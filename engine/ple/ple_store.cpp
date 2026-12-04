@@ -4,9 +4,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 
 #include "common/check.h"
 #include "ple/uring.h"
@@ -26,13 +28,61 @@ PLEStore::~PLEStore() {
   delete ring_;
   if (io_buf_) free(io_buf_);
   if (cache_data_) free(cache_data_);
+  if (ram_table_) free(ram_table_);
   if (fd_ >= 0) close(fd_);
 }
 
+namespace {
+
+inline float bf16_to_f32_host(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+inline uint16_t f32_to_bf16_rne_host(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7fffffffU) > 0x7f800000U) return 0x7fc0U;
+  uint32_t bias = ((u >> 16) & 1U) + 0x7fffU;
+  return static_cast<uint16_t>((u + bias) >> 16);
+}
+
+inline float fp8_e4m3fn_to_f32_host(uint8_t b) {
+  uint32_t sign = (b >> 7) & 1U;
+  uint32_t exp = (b >> 3) & 0xFU;
+  uint32_t mant = b & 0x7U;
+  if (exp == 15U && mant == 7U) return std::nanf("");
+  float val = (exp == 0U)
+                  ? std::ldexp(static_cast<float>(mant), -9)
+                  : std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+  return sign ? -val : val;
+}
+
+}  // namespace
+
+void PLEStore::unpack_row_to_bf16(const uint8_t* src_row, uint16_t* dst_bf16) const {
+  if (!is_fp8_) {
+    std::memcpy(dst_bf16, src_row, 256);
+  } else {
+    for (int j = 0; j < 128; ++j) {
+      dst_bf16[j] = fp8_lut_[src_row[j]];
+    }
+  }
+}
+
 void PLEStore::init(const std::string& ple_bin_path, const int64_t multipliers[3],
-                    uint32_t ngram_vocab_base, uint32_t eos_token_id, size_t cache_bytes) {
-  fd_ = open(ple_bin_path.c_str(), O_RDONLY | O_DIRECT);
-  Q4_CHECK(fd_ >= 0, "Cannot open PLE file O_DIRECT %s: %s", ple_bin_path.c_str(), strerror(errno));
+                    uint32_t ngram_vocab_base, uint32_t eos_token_id, size_t cache_bytes,
+                    bool is_fp8, uint16_t weight_scale_bf16, bool ram_resident) {
+  is_fp8_ = is_fp8;
+  ram_resident_ = ram_resident;
+  if (is_fp8_) {
+    float ws = bf16_to_f32_host(weight_scale_bf16);
+    for (int b = 0; b < 256; ++b) {
+      fp8_lut_[b] = f32_to_bf16_rne_host(fp8_e4m3fn_to_f32_host(static_cast<uint8_t>(b)) * ws);
+    }
+  }
 
   for (int i = 0; i < 3; ++i) mult_[i] = multipliers[i];
   eos_id_ = eos_token_id;
@@ -44,17 +94,44 @@ void PLEStore::init(const std::string& ple_bin_path, const int64_t multipliers[3
     off += head_sizes_[h];
   }
 
-  // Power-of-two sets of 4 x 512B sectors (2048 B per set)
-  size_t target_sets = std::max<size_t>(64, cache_bytes / (kWays * 512));
-  num_sets_ = 1;
-  while (num_sets_ * 2 <= target_sets) num_sets_ *= 2;
-  tags_.assign(num_sets_ * kWays, ~uint64_t(0));
-  clock_.assign(num_sets_, 0);
-  Q4_CHECK(posix_memalign(reinterpret_cast<void**>(&cache_data_), 4096, num_sets_ * kWays * 512) == 0,
-           "PLE cache alloc failed");
-  // Allocate one full 4096B page per in-flight slot so concurrent USB4/IOMMU O_DIRECT DMAs never share a page.
-  Q4_CHECK(posix_memalign(reinterpret_cast<void**>(&io_buf_), 4096, 256 * 4096) == 0, "PLE io_buf alloc failed");
-  ring_ = new RawUring(256);
+  if (ram_resident_) {
+    double t0 = monotonic_sec();
+    int rfd = open(ple_bin_path.c_str(), O_RDONLY);
+    Q4_CHECK(rfd >= 0, "Cannot open PLE file %s: %s", ple_bin_path.c_str(), strerror(errno));
+    struct stat st{};
+    Q4_CHECK(fstat(rfd, &st) == 0, "fstat failed on %s", ple_bin_path.c_str());
+    ram_table_bytes_ = static_cast<size_t>(st.st_size);
+    Q4_CHECK(posix_memalign(reinterpret_cast<void**>(&ram_table_), 4096, ram_table_bytes_) == 0,
+             "PLE RAM table alloc failed (%.2f GiB)", ram_table_bytes_ / (1024.0 * 1024.0 * 1024.0));
+    size_t rem = ram_table_bytes_, cur = 0;
+    while (rem > 0) {
+      size_t ch = rem > (64ULL << 20) ? (64ULL << 20) : rem;
+      ssize_t got = pread(rfd, ram_table_ + cur, ch, cur);
+      Q4_CHECK(got > 0, "Short pread loading PLE RAM table");
+      posix_fadvise(rfd, cur & ~4095ULL, (got + 8191ULL) & ~4095ULL, POSIX_FADV_DONTNEED);
+      cur += got;
+      rem -= got;
+    }
+    posix_fadvise(rfd, 0, 0, POSIX_FADV_DONTNEED);
+    close(rfd);
+    std::printf("[PLEStore] Loaded RAM-resident PLE table (%.2f GiB, fp8=%d) in %.2f s\n",
+                ram_table_bytes_ / (1024.0 * 1024.0 * 1024.0), is_fp8_ ? 1 : 0, monotonic_sec() - t0);
+  } else {
+    fd_ = open(ple_bin_path.c_str(), O_RDONLY | O_DIRECT);
+    Q4_CHECK(fd_ >= 0, "Cannot open PLE file O_DIRECT %s: %s", ple_bin_path.c_str(), strerror(errno));
+
+    // Power-of-two sets of 4 x 512B sectors (2048 B per set)
+    size_t target_sets = std::max<size_t>(64, cache_bytes / (kWays * 512));
+    num_sets_ = 1;
+    while (num_sets_ * 2 <= target_sets) num_sets_ *= 2;
+    tags_.assign(num_sets_ * kWays, ~uint64_t(0));
+    clock_.assign(num_sets_, 0);
+    Q4_CHECK(posix_memalign(reinterpret_cast<void**>(&cache_data_), 4096, num_sets_ * kWays * 512) == 0,
+             "PLE cache alloc failed");
+    // Allocate one full 4096B page per in-flight slot so concurrent USB4/IOMMU O_DIRECT DMAs never share a page.
+    Q4_CHECK(posix_memalign(reinterpret_cast<void**>(&io_buf_), 4096, 256 * 4096) == 0, "PLE io_buf alloc failed");
+    ring_ = new RawUring(256);
+  }
 
   worker_ = std::thread(&PLEStore::worker_loop, this);
 }
@@ -97,6 +174,16 @@ void PLEStore::compute_row_ids(const int32_t* token_ids, int num_tokens,
 }
 
 void PLEStore::execute_gather(const uint64_t* row_ids, int total_rows, uint16_t* dst_bf16) {
+  const uint32_t row_bytes = is_fp8_ ? 128u : 256u;
+  if (ram_resident_) {
+    for (int i = 0; i < total_rows; ++i) {
+      uint64_t r = row_ids[i];
+      cache_hits_++;
+      unpack_row_to_bf16(ram_table_ + r * row_bytes, dst_bf16 + static_cast<size_t>(i) * 128);
+    }
+    return;
+  }
+
   struct Miss {
     uint64_t sector;
     int out_idx;
@@ -105,10 +192,12 @@ void PLEStore::execute_gather(const uint64_t* row_ids, int total_rows, uint16_t*
   misses.reserve(total_rows);
 
   const size_t set_mask = num_sets_ - 1;
+  const uint32_t rows_per_sec_shift = is_fp8_ ? 2u : 1u;  // 4 rows (128B) or 2 rows (256B) per 512B sector
+  const uint64_t row_in_sec_mask = is_fp8_ ? 3ULL : 1ULL;
 
   for (int i = 0; i < total_rows; ++i) {
     uint64_t r = row_ids[i];
-    uint64_t sec = r >> 1;  // 2 rows (256B each) per 512B sector
+    uint64_t sec = r >> rows_per_sec_shift;
     size_t set = (sec * 0x9E3779B97F4A7C15ULL >> 16) & set_mask;
     const uint64_t* stags = &tags_[set * kWays];
     int hit_way = -1;
@@ -117,8 +206,8 @@ void PLEStore::execute_gather(const uint64_t* row_ids, int total_rows, uint16_t*
     }
     if (hit_way >= 0) {
       cache_hits_++;
-      const uint8_t* src = cache_data_ + (set * kWays + hit_way) * 512 + (r & 1) * 256;
-      std::memcpy(dst_bf16 + static_cast<size_t>(i) * 128, src, 256);
+      const uint8_t* src = cache_data_ + (set * kWays + hit_way) * 512 + (r & row_in_sec_mask) * row_bytes;
+      unpack_row_to_bf16(src, dst_bf16 + static_cast<size_t>(i) * 128);
     } else {
       cache_misses_++;
       misses.push_back({sec, i});
@@ -190,7 +279,8 @@ void PLEStore::execute_gather(const uint64_t* row_ids, int total_rows, uint16_t*
       for (int k = 0; k < uniq[u_idx].count; ++k) {
         int out_i = misses[uniq[u_idx].first_miss_idx + k].out_idx;
         uint64_t r = row_ids[out_i];
-        std::memcpy(dst_bf16 + static_cast<size_t>(out_i) * 128, sec_data + (r & 1) * 256, 256);
+        unpack_row_to_bf16(sec_data + (r & row_in_sec_mask) * row_bytes,
+                           dst_bf16 + static_cast<size_t>(out_i) * 128);
       }
       slot_free[slot] = true;
       completed++;

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from qwen4_ref import _nth_prime_after, run_reference
 
 
-def build_mini_checkpoint(out_dir: Path) -> None:
+def build_mini_checkpoint(out_dir: Path, fp8: bool = False) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(20261204)
 
@@ -128,10 +128,31 @@ def build_mini_checkpoint(out_dir: Path) -> None:
         tensors[f"{p}.input_mix_weight_up.weight"] = bf((4 * H, 256))
         tensors[f"{p}.block_inject_weight.weight"] = bf((4, 4 * H))
 
+    def quant_block128_fp8(shape, scale=0.02):
+        w = torch.randn(shape, dtype=torch.float32) * scale
+        N_d, K_d = shape
+        wb = w.view(N_d // 128, 128, K_d // 128, 128)
+        s_inv = (wb.abs().amax(dim=(1, 3)) / 448.0).clamp_min(1e-8)
+        wq = (wb / s_inv[:, None, :, None]).clamp(-448.0, 448.0).reshape(N_d, K_d).to(torch.float8_e4m3fn)
+        return wq, s_inv.contiguous()
+
     def add_moe(p: str):
         tensors[f"{p}.gate.weight"] = bf((E, H))
-        tensors[f"{p}.experts.gate_up_proj"] = bf((E, 2 * I, H))
-        tensors[f"{p}.experts.down_proj"] = bf((E, H, I))
+        if fp8:
+            for e_i in range(E):
+                ep = f"{p}.experts.{e_i}"
+                wg, sg = quant_block128_fp8((I, H))
+                wu, su = quant_block128_fp8((I, H))
+                wd, sd = quant_block128_fp8((H, I))
+                tensors[f"{ep}.gate_proj.weight"] = wg
+                tensors[f"{ep}.gate_proj.weight_scale_inv"] = sg
+                tensors[f"{ep}.up_proj.weight"] = wu
+                tensors[f"{ep}.up_proj.weight_scale_inv"] = su
+                tensors[f"{ep}.down_proj.weight"] = wd
+                tensors[f"{ep}.down_proj.weight_scale_inv"] = sd
+        else:
+            tensors[f"{p}.experts.gate_up_proj"] = bf((E, 2 * I, H))
+            tensors[f"{p}.experts.down_proj"] = bf((E, H, I))
         tensors[f"{p}.shared_expert.gate_proj.weight"] = bf((I, H))
         tensors[f"{p}.shared_expert.up_proj.weight"] = bf((I, H))
         tensors[f"{p}.shared_expert.down_proj.weight"] = bf((H, I))
@@ -180,8 +201,15 @@ def build_mini_checkpoint(out_dir: Path) -> None:
             tot = sum(_nth_prime_after(tcfg["ngram_vocab_size_base"] - 1, h + 1) for h in range(16))
             padded = math.ceil(tot / 512) * 512
             per_shard = padded // 4
-            for s in range(4):
-                tensors[f"{pp}.ple_embedding.ngram_embedding.shard_{s}.weight"] = bf((per_shard, 128))
+            if fp8:
+                ws = torch.tensor([0.015], dtype=torch.bfloat16)
+                tensors[f"{pp}.ple_embedding.ngram_embedding.weight_scale"] = ws
+                for s in range(4):
+                    raw = (torch.randn((per_shard, 128), dtype=torch.float32) * 1.5).clamp(-448.0, 448.0)
+                    tensors[f"{pp}.ple_embedding.ngram_embedding.shard_{s}.weight"] = raw.to(torch.float8_e4m3fn)
+            else:
+                for s in range(4):
+                    tensors[f"{pp}.ple_embedding.ngram_embedding.shard_{s}.weight"] = bf((per_shard, 128))
 
     # MTP layer
     tensors["mtp.pre_fc_norm_embedding.weight"] = bf((H,), 0.05)
@@ -234,11 +262,12 @@ def main():
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--work-dir", default="./synth_work")
+    ap.add_argument("--fp8", action="store_true")
     args = ap.parse_args()
     work = Path(args.work_dir)
     ckpt = work / "synth_ckpt"
     synth_golden = work / "golden"
-    build_mini_checkpoint(ckpt)
+    build_mini_checkpoint(ckpt, fp8=args.fp8)
     ids = torch.tensor([[10, 25, 4044, 77, 88, 99, 101, 202, 303, 404, 505, 606, 707, 808, 909, 1010,
                          1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919, 2020, 2121, 2222, 2323, 2424]],
                        dtype=torch.long)

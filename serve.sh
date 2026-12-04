@@ -24,6 +24,8 @@ trap cleanup EXIT INT TERM
 
 EXTRA_ARGS=()
 [[ "${QWEN_NO_CRC:-0}" == "1" ]] && EXTRA_ARGS+=(--no-crc)
+[[ "${QWEN_PLE_RAM:-0}" == "1" ]] && EXTRA_ARGS+=(--ple-ram)
+[[ -n "${QWEN_MODEL_NAME:-}" ]] && EXTRA_ARGS+=(--model-name "$QWEN_MODEL_NAME")
 
 "$ROOT/engine/build/server/qwengb10" serve \
   --weights "$WEIGHTS" \

@@ -36,6 +36,7 @@ QwenEngine::~QwenEngine() {
   cf(moe_sc_.top_idx); cf(moe_sc_.top_w); cf(moe_sc_.active_experts); cf(moe_sc_.active_masks);
   cf(moe_sc_.active_kslots); cf(moe_sc_.d_num_active); cf(moe_sc_.exp_inter);
   cf(moe_sc_.exp_down_out); cf(moe_sc_.tok_perm); cf(moe_sc_.exp_offsets);
+  cf(moe_sc_.x_fp8); cf(moe_sc_.x_scale); cf(moe_sc_.inter_fp8); cf(moe_sc_.inter_scale);
   if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -73,8 +74,15 @@ void QwenEngine::bind_weights() {
     }
     lw.moe_sh_router = weights_.bf16(p + ".moe.shared_and_router");
     lw.moe_sh_down = weights_.bf16(p + ".moe.shared_down");
-    lw.moe_exp_gu = weights_.bf16(p + ".moe.exp_gate_up");
-    lw.moe_exp_dn = weights_.bf16(p + ".moe.exp_down");
+    if (h.moe_is_fp8) {
+      lw.moe_exp_gu_fp8 = weights_.fp8(p + ".moe.exp_gate_up");
+      lw.moe_exp_gu_scale = weights_.fp32(p + ".moe.exp_gate_up_scale");
+      lw.moe_exp_dn_fp8 = weights_.fp8(p + ".moe.exp_down");
+      lw.moe_exp_dn_scale = weights_.fp32(p + ".moe.exp_down_scale");
+    } else {
+      lw.moe_exp_gu = weights_.bf16(p + ".moe.exp_gate_up");
+      lw.moe_exp_dn = weights_.bf16(p + ".moe.exp_down");
+    }
   };
 
   for (uint32_t l = 0; l < h.num_layers; ++l) {
@@ -174,8 +182,31 @@ void QwenEngine::allocate_buffers() {
   Q4_CUDA(cudaMalloc(&moe_sc_.exp_down_out, max_r * K_top * H * 2));
   Q4_CUDA(cudaMalloc(&moe_sc_.tok_perm, max_r * K_top * sizeof(int32_t)));
   Q4_CUDA(cudaMalloc(&moe_sc_.exp_offsets, (E + 1) * sizeof(int32_t)));
+  if (h.moe_is_fp8) {
+    size_t max_inter_vecs = std::max<size_t>(E * 16, max_r * K_top);
+    Q4_CUDA(cudaMalloc(&moe_sc_.x_fp8, max_r * H));
+    Q4_CUDA(cudaMalloc(&moe_sc_.x_scale, max_r * (H / 128) * sizeof(float)));
+    Q4_CUDA(cudaMalloc(&moe_sc_.inter_fp8, max_inter_vecs * MI));
+    Q4_CUDA(cudaMalloc(&moe_sc_.inter_scale, max_inter_vecs * (MI / 128) * sizeof(float)));
+  }
 
   h_seen_counts_.assign(V, 0);
+}
+
+void QwenEngine::dispatch_moe(const LayerWeightPtrs& lw, int rows, cudaStream_t s) {
+  const auto& h = weights_.hdr();
+  if (h.moe_is_fp8) {
+    run_sparse_moe_fp8(
+        d_sub_in_, rows, h.hidden_size, h.num_experts, h.num_experts_per_tok, h.moe_inter, h.shared_inter,
+        lw.moe_sh_router, lw.moe_sh_down,
+        lw.moe_exp_gu_fp8, lw.moe_exp_gu_scale, lw.moe_exp_dn_fp8, lw.moe_exp_dn_scale,
+        d_sub_out_, moe_sc_, s);
+  } else {
+    run_sparse_moe(
+        d_sub_in_, rows, h.hidden_size, h.num_experts, h.num_experts_per_tok, h.moe_inter, h.shared_inter,
+        lw.moe_sh_router, lw.moe_sh_down, lw.moe_exp_gu, lw.moe_exp_dn,
+        d_sub_out_, moe_sc_, s);
+  }
 }
 
 void QwenEngine::launch_trunk_and_head(int rows, int ple_slot, bool save_snaps, bool run_head, cudaStream_t s) {
@@ -236,10 +267,7 @@ void QwenEngine::launch_trunk_and_head(int rows, int ple_slot, bool save_snaps, 
         lw.mhc_norm, lw.mhc_down, lw.mhc_up, lw.mhc_inj,
         d_sub_in_, d_inj_w_, d_hc_norm_, d_hc_low_, d_hc_up_, s);
 
-    run_sparse_moe(
-        d_sub_in_, rows, H, h.num_experts, h.num_experts_per_tok, h.moe_inter, h.shared_inter,
-        lw.moe_sh_router, lw.moe_sh_down, lw.moe_exp_gu, lw.moe_exp_dn,
-        d_sub_out_, moe_sc_, s);
+    dispatch_moe(lw, rows, s);
 
     launch_hc_inject_add(d_hc_, d_sub_out_, d_inj_w_, d_hc_, rows, H, HC, s);
   }
@@ -302,10 +330,7 @@ void QwenEngine::launch_mtp_step(int rows, cudaStream_t s) {
       mtp_layer_.mhc_norm, mtp_layer_.mhc_down, mtp_layer_.mhc_up, mtp_layer_.mhc_inj,
       d_sub_in_, d_inj_w_, d_hc_norm_, d_hc_low_, d_hc_up_, s);
 
-  run_sparse_moe(
-      d_sub_in_, rows, H, h.num_experts, h.num_experts_per_tok, h.moe_inter, h.shared_inter,
-      mtp_layer_.moe_sh_router, mtp_layer_.moe_sh_down, mtp_layer_.moe_exp_gu, mtp_layer_.moe_exp_dn,
-      d_sub_out_, moe_sc_, s);
+  dispatch_moe(mtp_layer_, rows, s);
 
   launch_hc_inject_add(d_mtp_hc_, d_sub_out_, d_inj_w_, d_mtp_hc_, rows, H, HC, s);
 
@@ -375,8 +400,12 @@ void QwenEngine::init(const EngineConfig& cfg) {
   const auto& h = weights_.hdr();
   if (h.ple_layer_idx >= 0) {
     Q4_CHECK(!cfg_.ple_path.empty(), "PLE enabled in model but --ple path is empty");
-    const int64_t* mult = weights_.i64("L" + std::to_string(h.ple_layer_idx) + ".ple.multipliers");
-    ple_.init(cfg_.ple_path, mult, h.ngram_vocab_base, h.eos_token_id, cfg_.ple_cache_bytes);
+    std::string pp = "L" + std::to_string(h.ple_layer_idx) + ".ple";
+    const int64_t* mult = weights_.i64(pp + ".multipliers");
+    bool ple_fp8 = h.ple_is_fp8 != 0;
+    uint16_t ws_bf16 = ple_fp8 ? weights_.bf16(pp + ".weight_scale")[0] : 0x3f80U;
+    ple_.init(cfg_.ple_path, mult, h.ngram_vocab_base, h.eos_token_id,
+              cfg_.ple_cache_bytes, ple_fp8, ws_bf16, cfg_.ple_ram_resident);
   }
   bind_weights();
   allocate_buffers();
@@ -1077,8 +1106,7 @@ void QwenEngine::debug_prefill_with_dumps(
     launch_hc_inject_add(d_hc_, d_sub_out_, d_inj_w_, d_hc_, rows, H, HC, stream_);
     run_hyper_connection(d_hc_, rows, H, HC, lr, eps, lw.mhc_norm, lw.mhc_down, lw.mhc_up, lw.mhc_inj,
                          d_sub_in_, d_inj_w_, d_hc_norm_, d_hc_low_, d_hc_up_, stream_);
-    run_sparse_moe(d_sub_in_, rows, H, h.num_experts, h.num_experts_per_tok, h.moe_inter, h.shared_inter,
-                   lw.moe_sh_router, lw.moe_sh_down, lw.moe_exp_gu, lw.moe_exp_dn, d_sub_out_, moe_sc_, stream_);
+    dispatch_moe(lw, rows, stream_);
     launch_hc_inject_add(d_hc_, d_sub_out_, d_inj_w_, d_hc_, rows, H, HC, stream_);
 
     if (out_layer_hc) {
@@ -1161,9 +1189,7 @@ void QwenEngine::debug_prefill_with_dumps(
     run_hyper_connection(d_mtp_hc_, rows, H, HC, lr, eps,
                          mtp_layer_.mhc_norm, mtp_layer_.mhc_down, mtp_layer_.mhc_up, mtp_layer_.mhc_inj,
                          d_sub_in_, d_inj_w_, d_hc_norm_, d_hc_low_, d_hc_up_, stream_);
-    run_sparse_moe(d_sub_in_, rows, H, h.num_experts, h.num_experts_per_tok, h.moe_inter, h.shared_inter,
-                   mtp_layer_.moe_sh_router, mtp_layer_.moe_sh_down, mtp_layer_.moe_exp_gu, mtp_layer_.moe_exp_dn,
-                   d_sub_out_, moe_sc_, stream_);
+    dispatch_moe(mtp_layer_, rows, stream_);
     launch_hc_inject_add(d_mtp_hc_, d_sub_out_, d_inj_w_, d_mtp_hc_, rows, H, HC, stream_);
     run_hyper_connection(d_mtp_hc_ + (size_t)(rows - keep) * HC * H, keep, H, HC, lr, eps,
                          weights_.bf16("mtp.hc_mixer.norm"), weights_.bf16("mtp.hc_mixer.down"),

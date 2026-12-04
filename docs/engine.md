@@ -48,9 +48,10 @@ HTTP / OpenAI Client (SSE or JSON, text / tools / reasoning / base64 images)
 - `k_qsa_score_blocks` & `k_qsa_select_topk`: Computes `sum_{h=0..3} relu(dot(iq_h, ik_blk)) / sqrt(128)` and selects exact top-512 blocks (`2,048` tokens + `0..3` tail tokens) when sequence length exceeds `2,048` (taking the fast exact dense path when `<= 2,048`).
 - `k_qsa_sparse_attn`: 4-warp online-softmax GQA (`16 Q : 2 KV`, `head_dim = 256`) + per-element output `sigmoid` gate.
 
-### 2.5 `moe.cu` — Deterministic Zero-Atomic 256-Expert Sparse MoE
+### 2.5 `moe.cu` — Deterministic Zero-Atomic 256-Expert Sparse MoE (BF16 & Block-128 FP8)
 - Fuses `shared_expert.{gate,up}_proj` + router `gate` + `shared_expert_gate` into one `kSharedMix` GEMV/GEMM.
 - `k_moe_router_topk`: Single-warp `fp32` softmax + top-8 selection + `norm_topk_prob` normalization.
+- **Native Block-`[128, 128]` FP8 Mode (`run_sparse_moe_fp8`):** `k_quantize_act_fp8_128` dynamically quantizes `[1, 128]` BF16 input/intermediate blocks to `e4m3fn` (`cvt.rn.satfinite.e4m3x2.f32`), and `k_moe_{gate_up,down}_{grouped,prefill}_fp8` execute `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` directly on permute-free `8 × 128` (`1,024 B`) `kTiledFP8` tiles, scaling each 128-wide `K` block in `fp32` by `scale_a * weight_scale_inv` (`0 / 61,440` bit-mismatches between decode and prefill!).
 - **Decode/Verify (`rows <= 16`):** `k_moe_group_decode` deduplicates active experts across all `R` verify rows on device (`*d_num_active`, CUDA-graph safe!) so shared experts across `t, t+1, ...` are read from LPDDR5X **only once**, writing each `(r, k_slot)` output to `exp_down_out[(r * 8 + k_slot) * H]`.
 - **Prefill (`rows > 16`):** `k_moe_prefill_bucket` builds CSR expert offsets on GPU and runs batched `m16n8k16` tiles over 16-token chunks per expert.
 - **Deterministic Combine:** `k_moe_combine` sums `shared_expert + sum_{k=0..7} w[r,k] * exp[r,k]` in exact fixed order `k = 0..7` with `uint4` loads/stores — **zero `atomicAdd` contention** and **100% bit-exact invariance** across CUDA graphs, eager execution, and MTP `k = 0..3`.

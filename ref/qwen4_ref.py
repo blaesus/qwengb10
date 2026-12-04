@@ -83,7 +83,8 @@ class SafetensorReader:
         s0 = self.weight_map[k0]
         _, h0 = self._get_header(s0)
         rows_per_shard = h0[k0]["shape"][0]
-        row_bytes = head_dim * 2
+        is_fp8 = h0[k0]["dtype"] == "F8_E4M3"
+        row_bytes = head_dim if is_fp8 else head_dim * 2
 
         out_bytes = bytearray(len(flat) * row_bytes)
         fds: dict[str, int] = {}
@@ -104,6 +105,13 @@ class SafetensorReader:
             for fd in fds.values():
                 os.close(fd)
 
+        if is_fp8:
+            t8 = torch.frombuffer(memoryview(out_bytes), dtype=torch.float8_e4m3fn).clone()
+            t = t8.view(*row_ids.shape, head_dim).to(self.device).to(torch.bfloat16)
+            ws_key = f"{prefix}.weight_scale"
+            if self.has(ws_key):
+                t = t * self.get(ws_key)
+            return t
         t = torch.frombuffer(memoryview(out_bytes), dtype=torch.bfloat16).clone()
         return t.view(*row_ids.shape, head_dim).to(self.device)
 
@@ -469,8 +477,26 @@ def moe_forward(
         top_v = top_v / top_v.sum(dim=-1, keepdim=True)
     top_v = top_v.to(r_logits.dtype)
 
-    w_gu = reader.get(f"{prefix}.experts.gate_up_proj")  # [E, 2*I, H]
-    w_dn = reader.get(f"{prefix}.experts.down_proj")  # [E, H, I]
+    is_fp8 = reader.has(f"{prefix}.experts.0.gate_proj.weight_scale_inv")
+    w_gu = None if is_fp8 else reader.get(f"{prefix}.experts.gate_up_proj")  # [E, 2*I, H]
+    w_dn = None if is_fp8 else reader.get(f"{prefix}.experts.down_proj")  # [E, H, I]
+
+    def _fp8_block128_linear(act: torch.Tensor, w8: torch.Tensor, s_inv: torch.Tensor) -> torch.Tensor:
+        # Exact [1, 128] dynamic e4m3 activation x [128, 128] e4m3 weight block-scaled matmul
+        M_d, K_d = act.shape
+        N_d = w8.shape[0]
+        ab = act.float().view(M_d, K_d // 128, 128)
+        sa = (ab.abs().amax(dim=-1) / 448.0).clamp_min(1e-12)  # [M, K/128]
+        aq = (ab / sa.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()  # [M, K/128, 128]
+        wf = w8.float().view(N_d // 128, 128, K_d // 128, 128)
+        sf = s_inv.float()  # [N/128, K/128]
+        # Sum over intra-block 128 first, then scale by (sa * sf) and sum over K/128 blocks
+        out_f = torch.zeros((M_d, N_d // 128, 128), dtype=torch.float32, device=act.device)
+        for kb in range(K_d // 128):
+            # aq[:, kb, :]: [M, 128], wf[:, :, kb, :]: [NB, 128, 128] -> sub: [M, NB, 128]
+            sub = torch.einsum("mk,nbk->mnb", aq[:, kb, :], wf[:, :, kb, :])
+            out_f += sub * (sa[:, kb, None, None] * sf[None, :, kb, None])
+        return out_f.reshape(M_d, N_d).to(act.dtype)
 
     out = torch.zeros_like(xf)
     exp_mask = F.one_hot(top_i, num_classes=n_exp).permute(2, 1, 0)
@@ -479,10 +505,17 @@ def moe_forward(
         e = int(e_row[0].item())
         k_pos, tok_idx = torch.where(exp_mask[e])
         cur = xf[tok_idx]
-        gu = F.linear(cur, w_gu[e])
-        g_part, u_part = gu.chunk(2, dim=-1)
-        inter = F.silu(g_part) * u_part
-        y = F.linear(inter, w_dn[e]) * top_v[tok_idx, k_pos, None]
+        if is_fp8:
+            ep = f"{prefix}.experts.{e}"
+            g_part = _fp8_block128_linear(cur, reader.get(f"{ep}.gate_proj.weight"), reader.get(f"{ep}.gate_proj.weight_scale_inv"))
+            u_part = _fp8_block128_linear(cur, reader.get(f"{ep}.up_proj.weight"), reader.get(f"{ep}.up_proj.weight_scale_inv"))
+            inter = F.silu(g_part) * u_part
+            y = _fp8_block128_linear(inter, reader.get(f"{ep}.down_proj.weight"), reader.get(f"{ep}.down_proj.weight_scale_inv")) * top_v[tok_idx, k_pos, None]
+        else:
+            gu = F.linear(cur, w_gu[e])
+            g_part, u_part = gu.chunk(2, dim=-1)
+            inter = F.silu(g_part) * u_part
+            y = F.linear(inter, w_dn[e]) * top_v[tok_idx, k_pos, None]
         out.index_add_(0, tok_idx, y.to(out.dtype))
 
     w_sg = reader.get(f"{prefix}.shared_expert.gate_proj.weight")

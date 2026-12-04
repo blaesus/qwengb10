@@ -2,10 +2,10 @@
 
 `qwengb10` serves the exact `bfloat16` bytes of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`c06f0c19d9411aba77f8d5948f69ae825c7161cb`) with **zero requantisation**. Offline conversion (`q4w_convert`) splits the 105.842 GiB HuggingFace safetensors checkpoint into two files:
 
-1. **`qwen4.q4w` (~67.70 GiB):** All 40 decoder layers, 256-expert MoEs, 30 GatedDeltaNet blocks, 10 QSA blocks, 27-layer Vision ViT + PatchMerger, 1-layer MTP head, `lm_head`, and `embed_tokens`. Every entry carries a hardware ARMv8 CRC32C checksum verified at load time.
-2. **`ple_ngram.bin` (38.148 GiB = `160,003,584 × 256` bytes):** Concatenation of the 128 shards of `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight`, served directly from SSD via `O_DIRECT` + `io_uring` + a 512 MiB 4-way set-associative hot-sector cache.
+1. **`.q4w` (`67.70 GiB` for BF16, `36.95 GiB` for `-FP8`):** All 40 decoder layers, 256-expert MoEs (`kTiledSwiGLU` / `kTiledBF16` in BF16, or `kTiledSwiGLUFP8` / `kTiledFP8` + `kRawFP32` `[128, 128]` scales in `-FP8`), 30 GatedDeltaNet blocks, 10 QSA blocks, 27-layer Vision ViT + PatchMerger, 1-layer MTP head, `lm_head`, and `embed_tokens`. Every entry carries a hardware ARMv8 CRC32C checksum verified at load time.
+2. **`ple_ngram*.bin` (`38.148 GiB` BF16 `256 B/row`, or `19.074 GiB` FP8 `128 B/row`):** Concatenation of the 128 shards of `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight`, served via `O_DIRECT` + `io_uring` + a 512 MiB 4-way set-associative hot-sector cache (or loaded into host RAM via `--ple-ram`).
 
-`q4w_verify` independently un-tiles and un-fuses every tensor in `qwen4.q4w` + `ple_ngram.bin` and compares all **1,466** checkpoint tensors byte-for-byte against the original `.safetensors` shards (`0` bit differences permitted).
+`q4w_verify` independently un-tiles and un-fuses every tensor in `.q4w` + `ple_ngram*.bin` and compares all **1,466** (BF16) or **64,361** (`-FP8`) checkpoint tensors byte-for-byte against the original `.safetensors` shards (`0` bit differences permitted).
 
 ---
 

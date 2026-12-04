@@ -25,7 +25,9 @@ Given token history `hist = [prev_2, prev_1, tok_0, ..., tok_{S-1}]` (initialize
 ## 2. `O_DIRECT` + Raw Syscall `io_uring` + 4-Way Sector Cache (`engine/ple/`)
 
 1. **Zero Page-Cache Pollution:** `ple_ngram.bin` is opened with `O_RDONLY | O_DIRECT`. On GB10 unified memory, `cudaMalloc` cannot evict reclaimable OS page cache fast enough under allocation bursts; `O_DIRECT` guarantees zero page-cache footprint regardless of how many million tokens are served.
-2. **512-Byte Sector Geometry:** Two consecutive 256-byte PLE rows (`2k`, `2k+1`) occupy one 512-byte `O_DIRECT` logical sector (`sector = row_id >> 1`, sub-offset `(row_id & 1) * 256`).
+2. **512-Byte Sector Geometry & FP8 (`128 B/row`) + `--ple-ram` Support:**
+   - In BF16 (`ple_is_fp8 = 0`), two consecutive 256-byte PLE rows (`2k`, `2k+1`) occupy one 512-byte `O_DIRECT` logical sector (`sector = row_id >> 1`).
+   - In `Qwen4-35B-A3B-FP8` (`ple_is_fp8 = 1`), four consecutive 128-byte `e4m3fn` PLE rows occupy one 512-byte sector (`sector = row_id >> 2`), unpacked to BF16 via a precomputed 256-entry RNE lookup table `bf16(float(e4m3) * float(weight_scale_bf16))`. Because the entire FP8 PLE table is `19.074 GiB` alongside `36.95 GiB` of `.q4w` weights, `--ple-ram` (`QWEN_PLE_RAM=1`) can also hold all 160M rows in host RAM (`POSIX_FADV_DONTNEED` on load) with zero SSD I/O.
 3. **Page-Isolated Bounce Slots (`4096 B` stride):** External USB4 NVMe enclosures on ARM64 (`aarch64`) go through IOMMU page-granule bounce mapping (`4096` B). Giving each of the `QD = 128` in-flight `io_uring` read slots its own dedicated `4096`-byte page (`io_buf_ + slot * 4096`, 1 MiB total) prevents sub-page IOMMU bounce writebacks from clobbering sibling in-flight reads.
 4. **4-Way Set-Associative Hot-Sector Cache (512 MiB default):** Indexed by multiplicative Fibonacci hash `(sector * 0x9E3779B97F4A7C15 >> 16) & (num_sets - 1)` with per-set round-robin replacement (`1,048,576` cached 512B sectors = `2,097,152` hot PLE rows). Repeated n-grams in code, JSON schemas, system prompts, and multi-turn conversations hit directly in RAM in nanoseconds.
 5. **Intra-Chunk Sector Deduplication & Double-Buffered Prefetch:**

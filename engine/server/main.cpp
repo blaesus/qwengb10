@@ -402,6 +402,7 @@ int run_serve(int argc, char** argv) {
     else if (a == "--max-seq" && i + 1 < argc) cfg.max_seq_len = std::stoi(argv[++i]);
     else if (a == "--chunk-size" && i + 1 < argc) cfg.prefill_chunk_size = std::stoi(argv[++i]);
     else if (a == "--ple-cache-mb" && i + 1 < argc) cfg.ple_cache_bytes = size_t(std::stoull(argv[++i])) << 20;
+    else if (a == "--ple-ram") cfg.ple_ram_resident = true;
     else if (a == "--mtp" && i + 1 < argc) default_mtp = std::stoi(argv[++i]);
     else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
     else if (a == "--no-crc") cfg.verify_crc = false;
@@ -480,6 +481,7 @@ int run_bench(int argc, char** argv) {
     else if (a == "--max-seq" && i + 1 < argc) cfg.max_seq_len = std::stoi(argv[++i]);
     else if (a == "--chunk-size" && i + 1 < argc) cfg.prefill_chunk_size = std::stoi(argv[++i]);
     else if (a == "--ple-cache-mb" && i + 1 < argc) cfg.ple_cache_bytes = size_t(std::stoull(argv[++i])) << 20;
+    else if (a == "--ple-ram") cfg.ple_ram_resident = true;
     else die("Unknown bench option: %s", a.c_str());
   }
   Q4_CHECK(!cfg.q4w_path.empty(), "Usage: qwengb10 bench --weights FILE.q4w [--ple PLE.bin] ...");

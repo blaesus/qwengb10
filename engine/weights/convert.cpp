@@ -160,13 +160,18 @@ static void convert_checkpoint(const std::string& ckpt_dir, const std::string& o
     hdr.layer_types[i] = (lt == "linear_attention") ? 0 : 1;
   }
 
-  std::printf("Plan: %zu checkpoint tensors, layers=%u, experts=%u, vocab=%u, mtp=%u, vision=%u, ple_layer=%d\n",
+  std::string lmp = ckpt.has("model.language_model.embed_tokens.weight") ? "model.language_model" : "model";
+  hdr.moe_is_fp8 = ckpt.has(lmp + ".layers.0.mlp.experts.0.gate_proj.weight_scale_inv") ? 1 : 0;
+  hdr.ple_is_fp8 = (hdr.ple_layer_idx >= 0 &&
+                    ckpt.has(lmp + ".layers." + std::to_string(hdr.ple_layer_idx) +
+                             ".ple.ple_embedding.ngram_embedding.weight_scale")) ? 1 : 0;
+
+  std::printf("Plan: %zu checkpoint tensors, layers=%u, experts=%u, vocab=%u, mtp=%u, vision=%u, ple_layer=%d, moe_fp8=%u, ple_fp8=%u\n",
               ckpt.all().size(), hdr.num_layers, hdr.num_experts, hdr.vocab_size,
-              hdr.has_mtp, hdr.has_vision, hdr.ple_layer_idx);
+              hdr.has_mtp, hdr.has_vision, hdr.ple_layer_idx, hdr.moe_is_fp8, hdr.ple_is_fp8);
   if (plan_only) return;
 
   Q4WWriter wr(out_q4w, 2048);
-  std::string lmp = ckpt.has("model.language_model.embed_tokens.weight") ? "model.language_model" : "model";
   const uint32_t H = hdr.hidden_size, HC = hdr.hc_count, E = hdr.num_experts;
   const uint32_t MI = hdr.moe_inter, SI = hdr.shared_inter;
 
@@ -247,30 +252,70 @@ static void convert_checkpoint(const std::string& ckpt_dir, const std::string& o
 
     write_tiled_2d(sp + ".shared_expert.down_proj.weight", dp + ".shared_down");
 
-    // 2. Routed experts gate_up [E, 2*MI, H] -> SwiGLU interleaved per expert + 8x64 tiled
-    {
-      size_t per_e = size_t(2 * MI) * H;
-      std::vector<uint16_t> src_all(size_t(E) * per_e), dst_all(size_t(E) * per_e), tmp(per_e);
-      ckpt.read_bytes(sp + ".experts.gate_up_proj", src_all.data());
+    if (hdr.moe_is_fp8) {
+      Q4_CHECK(MI % 128 == 0 && H % 128 == 0, "FP8 MoE requires dims %% 128 == 0 (MI=%u, H=%u)", MI, H);
+      const uint32_t mb_cnt = MI / 128, hb_cnt = H / 128;
+      size_t per_gu = size_t(2 * MI) * H;
+      size_t per_dn = size_t(H) * MI;
+      std::vector<uint8_t> gu_dst(size_t(E) * per_gu), dn_dst(size_t(E) * per_dn);
+      std::vector<uint8_t> g_raw(size_t(MI) * H), u_raw(size_t(MI) * H), gu_tmp(per_gu), d_raw(per_dn);
+      std::vector<float> gu_scales(size_t(E) * mb_cnt * hb_cnt * 2);
+      std::vector<float> dn_scales(size_t(E) * hb_cnt * mb_cnt);
+      std::vector<float> gs(mb_cnt * hb_cnt), us(mb_cnt * hb_cnt);
+
       for (uint32_t e = 0; e < E; ++e) {
-        const uint16_t* esrc = src_all.data() + size_t(e) * per_e;
+        std::string ep = sp + ".experts." + std::to_string(e);
+        ckpt.read_bytes(ep + ".gate_proj.weight", g_raw.data());
+        ckpt.read_bytes(ep + ".up_proj.weight", u_raw.data());
+        ckpt.read_bytes(ep + ".gate_proj.weight_scale_inv", gs.data());
+        ckpt.read_bytes(ep + ".up_proj.weight_scale_inv", us.data());
         for (uint32_t m = 0; m < MI; ++m) {
-          std::memcpy(tmp.data() + (2 * m) * H, esrc + m * H, H * 2);
-          std::memcpy(tmp.data() + (2 * m + 1) * H, esrc + (MI + m) * H, H * 2);
+          std::memcpy(gu_tmp.data() + size_t(2 * m) * H, g_raw.data() + size_t(m) * H, H);
+          std::memcpy(gu_tmp.data() + size_t(2 * m + 1) * H, u_raw.data() + size_t(m) * H, H);
         }
-        bf16_tile_2d(dst_all.data() + size_t(e) * per_e, tmp.data(), 2 * MI, H);
+        fp8_tile_2d(gu_dst.data() + size_t(e) * per_gu, gu_tmp.data(), 2 * MI, H);
+        float* s_dst = gu_scales.data() + size_t(e) * mb_cnt * hb_cnt * 2;
+        for (size_t idx = 0; idx < size_t(mb_cnt) * hb_cnt; ++idx) {
+          s_dst[2 * idx + 0] = gs[idx];
+          s_dst[2 * idx + 1] = us[idx];
+        }
+
+        ckpt.read_bytes(ep + ".down_proj.weight", d_raw.data());
+        fp8_tile_2d(dn_dst.data() + size_t(e) * per_dn, d_raw.data(), H, MI);
+        ckpt.read_bytes(ep + ".down_proj.weight_scale_inv", dn_scales.data() + size_t(e) * hb_cnt * mb_cnt);
       }
-      wr.add_entry(dp + ".exp_gate_up", Q4Fmt::kTiledSwiGLU, {E, 2 * MI, H}, dst_all.data(), dst_all.size() * 2);
-    }
-    // 3. Routed experts down [E, H, MI] -> 8x64 tiled per expert
-    {
-      size_t per_e = size_t(H) * MI;
-      std::vector<uint16_t> src_all(size_t(E) * per_e), dst_all(size_t(E) * per_e);
-      ckpt.read_bytes(sp + ".experts.down_proj", src_all.data());
-      for (uint32_t e = 0; e < E; ++e) {
-        bf16_tile_2d(dst_all.data() + size_t(e) * per_e, src_all.data() + size_t(e) * per_e, H, MI);
+      wr.add_entry(dp + ".exp_gate_up", Q4Fmt::kTiledSwiGLUFP8, {E, 2 * MI, H}, gu_dst.data(), gu_dst.size());
+      wr.add_entry(dp + ".exp_gate_up_scale", Q4Fmt::kRawFP32, {E, mb_cnt, hb_cnt, 2},
+                   gu_scales.data(), gu_scales.size() * sizeof(float));
+      wr.add_entry(dp + ".exp_down", Q4Fmt::kTiledFP8, {E, H, MI}, dn_dst.data(), dn_dst.size());
+      wr.add_entry(dp + ".exp_down_scale", Q4Fmt::kRawFP32, {E, hb_cnt, mb_cnt},
+                   dn_scales.data(), dn_scales.size() * sizeof(float));
+    } else {
+      // 2. Routed experts gate_up [E, 2*MI, H] -> SwiGLU interleaved per expert + 8x64 tiled
+      {
+        size_t per_e = size_t(2 * MI) * H;
+        std::vector<uint16_t> src_all(size_t(E) * per_e), dst_all(size_t(E) * per_e), tmp(per_e);
+        ckpt.read_bytes(sp + ".experts.gate_up_proj", src_all.data());
+        for (uint32_t e = 0; e < E; ++e) {
+          const uint16_t* esrc = src_all.data() + size_t(e) * per_e;
+          for (uint32_t m = 0; m < MI; ++m) {
+            std::memcpy(tmp.data() + (2 * m) * H, esrc + m * H, H * 2);
+            std::memcpy(tmp.data() + (2 * m + 1) * H, esrc + (MI + m) * H, H * 2);
+          }
+          bf16_tile_2d(dst_all.data() + size_t(e) * per_e, tmp.data(), 2 * MI, H);
+        }
+        wr.add_entry(dp + ".exp_gate_up", Q4Fmt::kTiledSwiGLU, {E, 2 * MI, H}, dst_all.data(), dst_all.size() * 2);
       }
-      wr.add_entry(dp + ".exp_down", Q4Fmt::kTiledBF16, {E, H, MI}, dst_all.data(), dst_all.size() * 2);
+      // 3. Routed experts down [E, H, MI] -> 8x64 tiled per expert
+      {
+        size_t per_e = size_t(H) * MI;
+        std::vector<uint16_t> src_all(size_t(E) * per_e), dst_all(size_t(E) * per_e);
+        ckpt.read_bytes(sp + ".experts.down_proj", src_all.data());
+        for (uint32_t e = 0; e < E; ++e) {
+          bf16_tile_2d(dst_all.data() + size_t(e) * per_e, src_all.data() + size_t(e) * per_e, H, MI);
+        }
+        wr.add_entry(dp + ".exp_down", Q4Fmt::kTiledBF16, {E, H, MI}, dst_all.data(), dst_all.size() * 2);
+      }
     }
   };
 
@@ -309,6 +354,9 @@ static void convert_checkpoint(const std::string& ckpt_dir, const std::string& o
       int64_t mult[3];
       ckpt.read_bytes(pp + ".ple_embedding.layer_multipliers", mult);
       wr.add_entry(dp + ".ple.multipliers", Q4Fmt::kRawI64, {3}, mult, sizeof(mult), /*host_only=*/true);
+      if (hdr.ple_is_fp8) {
+        write_raw_bf16(pp + ".ple_embedding.ngram_embedding.weight_scale", dp + ".ple.weight_scale", /*host_only=*/true);
+      }
 
       // Write flat ple_ngram.bin
       if (!out_ple.empty()) {
@@ -334,8 +382,9 @@ static void convert_checkpoint(const std::string& ckpt_dir, const std::string& o
         fsync(pfd);
         posix_fadvise(pfd, 0, 0, POSIX_FADV_DONTNEED);
         close(pfd);
-        std::printf("Wrote PLE table %s: %.3f GiB (%u rows x 256 B)\n",
-                    out_ple.c_str(), cur_poff / (1024.0 * 1024.0 * 1024.0), hdr.ngram_padded_rows);
+        std::printf("Wrote PLE table %s: %.3f GiB (%u rows x %u B, fp8=%u)\n",
+                    out_ple.c_str(), cur_poff / (1024.0 * 1024.0 * 1024.0), hdr.ngram_padded_rows,
+                    hdr.ple_is_fp8 ? 128u : 256u, hdr.ple_is_fp8);
       }
     }
     if ((l + 1) % 8 == 0 || l + 1 == hdr.num_layers) {
@@ -380,11 +429,11 @@ int main(int argc, char** argv) {
     std::string a = argv[i];
     if (a == "--ckpt" && i + 1 < argc) ckpt = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_q4w = argv[++i];
-    else if (a == "--ple-out" && i + 1 < argc) out_ple = argv[++i];
+    else if ((a == "--ple-out" || a == "--ple") && i + 1 < argc) out_ple = argv[++i];
     else if (a == "--plan") plan = true;
     else q4::die("Unknown arg: %s", a.c_str());
   }
-  Q4_CHECK(!ckpt.empty(), "Usage: q4w_convert --ckpt DIR [--plan | --out FILE.q4w --ple-out PLE.bin]");
+  Q4_CHECK(!ckpt.empty(), "Usage: q4w_convert --ckpt DIR [--plan | --out FILE.q4w --ple PLE.bin]");
   if (!plan) Q4_CHECK(!out_q4w.empty(), "--out required unless --plan");
   q4::convert_checkpoint(ckpt, out_q4w, out_ple, plan);
   return 0;

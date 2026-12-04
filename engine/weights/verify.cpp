@@ -144,30 +144,74 @@ static void verify_files(const std::string& ckpt_dir, const std::string& q4w_pat
       check_bytes_eq(sp + ".shared_expert_gate.weight", untiled.data() + (2 * SI + E) * H, H * 2);
     }
     check_tiled_2d(sp + ".shared_expert.down_proj.weight", dp + ".shared_down");
-    {
-      const auto& e = emap.at(dp + ".exp_gate_up");
-      size_t per_e = size_t(2 * MI) * H;
-      std::vector<uint16_t> tiled(size_t(E) * per_e), un(size_t(E) * per_e), tmp(per_e);
-      pread_exact(fd, tiled.data(), e.nbytes, e.offset);
+    if (hdr.moe_is_fp8) {
+      const uint32_t mb_cnt = MI / 128, hb_cnt = H / 128;
+      size_t per_gu = size_t(2 * MI) * H;
+      size_t per_dn = size_t(H) * MI;
+      const auto& e_gu = emap.at(dp + ".exp_gate_up");
+      const auto& e_gus = emap.at(dp + ".exp_gate_up_scale");
+      const auto& e_dn = emap.at(dp + ".exp_down");
+      const auto& e_dns = emap.at(dp + ".exp_down_scale");
+
+      std::vector<uint8_t> gu_tiled(e_gu.nbytes), dn_tiled(e_dn.nbytes);
+      std::vector<float> gu_scales(size_t(E) * mb_cnt * hb_cnt * 2);
+      std::vector<float> dn_scales(size_t(E) * hb_cnt * mb_cnt);
+      pread_exact(fd, gu_tiled.data(), e_gu.nbytes, e_gu.offset);
+      pread_exact(fd, gu_scales.data(), e_gus.nbytes, e_gus.offset);
+      pread_exact(fd, dn_tiled.data(), e_dn.nbytes, e_dn.offset);
+      pread_exact(fd, dn_scales.data(), e_dns.nbytes, e_dns.offset);
+
+      std::vector<uint8_t> gu_tmp(per_gu), g_un(size_t(MI) * H), u_un(size_t(MI) * H), d_un(per_dn);
+      std::vector<float> gs(mb_cnt * hb_cnt), us(mb_cnt * hb_cnt);
       for (uint32_t ex = 0; ex < E; ++ex) {
-        bf16_untile_2d(tmp.data(), tiled.data() + size_t(ex) * per_e, 2 * MI, H);
-        uint16_t* dst_e = un.data() + size_t(ex) * per_e;
+        std::string ep = sp + ".experts." + std::to_string(ex);
+        fp8_untile_2d(gu_tmp.data(), gu_tiled.data() + size_t(ex) * per_gu, 2 * MI, H);
         for (uint32_t m = 0; m < MI; ++m) {
-          std::memcpy(dst_e + m * H, tmp.data() + (2 * m) * H, H * 2);
-          std::memcpy(dst_e + (MI + m) * H, tmp.data() + (2 * m + 1) * H, H * 2);
+          std::memcpy(g_un.data() + size_t(m) * H, gu_tmp.data() + size_t(2 * m) * H, H);
+          std::memcpy(u_un.data() + size_t(m) * H, gu_tmp.data() + size_t(2 * m + 1) * H, H);
         }
+        const float* s_src = gu_scales.data() + size_t(ex) * mb_cnt * hb_cnt * 2;
+        for (size_t idx = 0; idx < size_t(mb_cnt) * hb_cnt; ++idx) {
+          gs[idx] = s_src[2 * idx + 0];
+          us[idx] = s_src[2 * idx + 1];
+        }
+        check_bytes_eq(ep + ".gate_proj.weight", g_un.data(), g_un.size());
+        check_bytes_eq(ep + ".up_proj.weight", u_un.data(), u_un.size());
+        check_bytes_eq(ep + ".gate_proj.weight_scale_inv", gs.data(), gs.size() * sizeof(float));
+        check_bytes_eq(ep + ".up_proj.weight_scale_inv", us.data(), us.size() * sizeof(float));
+
+        fp8_untile_2d(d_un.data(), dn_tiled.data() + size_t(ex) * per_dn, H, MI);
+        check_bytes_eq(ep + ".down_proj.weight", d_un.data(), d_un.size());
+        check_bytes_eq(ep + ".down_proj.weight_scale_inv",
+                       dn_scales.data() + size_t(ex) * hb_cnt * mb_cnt,
+                       size_t(hb_cnt) * mb_cnt * sizeof(float));
       }
-      check_bytes_eq(sp + ".experts.gate_up_proj", un.data(), un.size() * 2);
-    }
-    {
-      const auto& e = emap.at(dp + ".exp_down");
-      size_t per_e = size_t(H) * MI;
-      std::vector<uint16_t> tiled(size_t(E) * per_e), un(size_t(E) * per_e);
-      pread_exact(fd, tiled.data(), e.nbytes, e.offset);
-      for (uint32_t ex = 0; ex < E; ++ex) {
-        bf16_untile_2d(un.data() + size_t(ex) * per_e, tiled.data() + size_t(ex) * per_e, H, MI);
+    } else {
+      {
+        const auto& e = emap.at(dp + ".exp_gate_up");
+        size_t per_e = size_t(2 * MI) * H;
+        std::vector<uint16_t> tiled(size_t(E) * per_e), un(size_t(E) * per_e), tmp(per_e);
+        pread_exact(fd, tiled.data(), e.nbytes, e.offset);
+        for (uint32_t ex = 0; ex < E; ++ex) {
+          bf16_untile_2d(tmp.data(), tiled.data() + size_t(ex) * per_e, 2 * MI, H);
+          uint16_t* dst_e = un.data() + size_t(ex) * per_e;
+          for (uint32_t m = 0; m < MI; ++m) {
+            std::memcpy(dst_e + m * H, tmp.data() + (2 * m) * H, H * 2);
+            std::memcpy(dst_e + (MI + m) * H, tmp.data() + (2 * m + 1) * H, H * 2);
+          }
+        }
+        check_bytes_eq(sp + ".experts.gate_up_proj", un.data(), un.size() * 2);
       }
-      check_bytes_eq(sp + ".experts.down_proj", un.data(), un.size() * 2);
+      {
+        const auto& e = emap.at(dp + ".exp_down");
+        size_t per_e = size_t(H) * MI;
+        std::vector<uint16_t> tiled(size_t(E) * per_e), un(size_t(E) * per_e);
+        pread_exact(fd, tiled.data(), e.nbytes, e.offset);
+        for (uint32_t ex = 0; ex < E; ++ex) {
+          bf16_untile_2d(un.data() + size_t(ex) * per_e, tiled.data() + size_t(ex) * per_e, H, MI);
+        }
+        check_bytes_eq(sp + ".experts.down_proj", un.data(), un.size() * 2);
+      }
     }
   };
 
@@ -202,6 +246,9 @@ static void verify_files(const std::string& ckpt_dir, const std::string& q4w_pat
       check_raw(pp + ".norm_conv.weight", dp + ".ple.norm_conv");
       check_raw(pp + ".conv1d.weight", dp + ".ple.conv1d");
       check_raw(pp + ".ple_embedding.layer_multipliers", dp + ".ple.multipliers");
+      if (hdr.ple_is_fp8) {
+        check_raw(pp + ".ple_embedding.ngram_embedding.weight_scale", dp + ".ple.weight_scale");
+      }
       if (ckpt.has(pp + ".ple_embedding.ngram_heads_vocab_sizes")) {
         uint64_t ng_heads = (hdr.ngram_size - 1) * hdr.heads_per_ngram;
         std::vector<int64_t> exp_sz(ng_heads), exp_off(ng_heads);
@@ -268,11 +315,11 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--ckpt" && i + 1 < argc) ckpt = argv[++i];
-    else if (a == "--file" && i + 1 < argc) q4w = argv[++i];
+    else if ((a == "--file" || a == "--q4w" || a == "--weights") && i + 1 < argc) q4w = argv[++i];
     else if (a == "--ple" && i + 1 < argc) ple = argv[++i];
     else q4::die("Unknown arg: %s", a.c_str());
   }
-  Q4_CHECK(!ckpt.empty() && !q4w.empty(), "Usage: q4w_verify --ckpt DIR --file FILE.q4w [--ple PLE.bin]");
+  Q4_CHECK(!ckpt.empty() && !q4w.empty(), "Usage: q4w_verify --ckpt DIR --q4w FILE.q4w [--ple PLE.bin]");
   q4::verify_files(ckpt, q4w, ple);
   return 0;
 }

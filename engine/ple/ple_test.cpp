@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -31,9 +32,11 @@ int main(int argc, char** argv) {
   w.load(q4w_path, true);
   const auto& h = w.hdr();
   const int64_t* mult = w.i64("L1.ple.multipliers");
+  const bool is_fp8 = h.ple_is_fp8 != 0;
+  const uint16_t ws_bf16 = is_fp8 ? w.bf16("L1.ple.weight_scale")[0] : 0x3f80U;
 
   q4::PLEStore store;
-  store.init(ple_path, mult, h.ngram_vocab_base, h.eos_token_id, 4ULL << 20);
+  store.init(ple_path, mult, h.ngram_vocab_base, h.eos_token_id, 4ULL << 20, is_fp8, ws_bf16);
 
   std::vector<int32_t> seq = {10, 25, 4044, 77, 88, 99, 101, 202, 303, 404, 505, 606, 707, 808, 909, 1010,
                               1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919, 2020, 2121, 2222, 2323, 2424};
@@ -60,9 +63,28 @@ int main(int argc, char** argv) {
   std::vector<uint64_t> row_ids(N * 16);
   auto ctx_ref = store.initial_state();
   store.compute_row_ids(seq.data(), N, ctx_ref, row_ids.data());
+
+  uint32_t u_ws = static_cast<uint32_t>(ws_bf16) << 16;
+  float f_ws = 1.0f;
+  std::memcpy(&f_ws, &u_ws, 4);
+
   for (int i = 0; i < N * 16; ++i) {
     uint16_t expected[128];
-    Q4_CHECK(pread(fd, expected, 256, row_ids[i] * 256ULL) == 256, "pread failed");
+    if (!is_fp8) {
+      Q4_CHECK(pread(fd, expected, 256, row_ids[i] * 256ULL) == 256, "pread failed");
+    } else {
+      uint8_t raw8[128];
+      Q4_CHECK(pread(fd, raw8, 128, row_ids[i] * 128ULL) == 128, "pread fp8 failed");
+      for (int j = 0; j < 128; ++j) {
+        uint8_t b = raw8[j];
+        uint32_t sign = (b >> 7) & 1U, exp = (b >> 3) & 0xFU, mant = b & 0x7U;
+        float val = (exp == 0U) ? std::ldexp(float(mant), -9) : std::ldexp(1.0f + float(mant) * 0.125f, int(exp) - 7);
+        float prod = (sign ? -val : val) * f_ws;
+        uint32_t u;
+        std::memcpy(&u, &prod, 4);
+        expected[j] = static_cast<uint16_t>((u + (((u >> 16) & 1U) + 0x7fffU)) >> 16);
+      }
+    }
     if (std::memcmp(expected, out_full.data() + i * 128, 256) != 0) {
       q4::die("out_full != pread at i=%d (row=%llu): got %04x expected %04x",
               i, (unsigned long long)row_ids[i], out_full[i * 128], expected[0]);
@@ -74,7 +96,7 @@ int main(int argc, char** argv) {
   }
   close(fd);
 
-  std::printf("PASSED ple_test: %d tokens, full==incremental==pread bit-exact (hits=%llu, misses=%llu)\n",
-              N, (unsigned long long)store.hits(), (unsigned long long)store.misses());
+  std::printf("PASSED ple_test (fp8=%d): %d tokens, full==incremental==pread bit-exact (hits=%llu, misses=%llu)\n",
+              is_fp8 ? 1 : 0, N, (unsigned long long)store.hits(), (unsigned long long)store.misses());
   return 0;
 }

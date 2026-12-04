@@ -21,6 +21,7 @@ struct EngineConfig {
   int max_seq_len = 65536;
   int prefill_chunk_size = 2048;
   size_t ple_cache_bytes = 512ULL << 20;
+  bool ple_ram_resident = false;
   bool use_cuda_graphs = true;
   bool verify_crc = true;
 };
@@ -59,6 +60,8 @@ struct LayerWeightPtrs {
   // MoE
   const uint16_t *moe_sh_router = nullptr, *moe_sh_down = nullptr;
   const uint16_t *moe_exp_gu = nullptr, *moe_exp_dn = nullptr;
+  const uint8_t *moe_exp_gu_fp8 = nullptr, *moe_exp_dn_fp8 = nullptr;
+  const float *moe_exp_gu_scale = nullptr, *moe_exp_dn_scale = nullptr;
 };
 
 struct PrefixSnapshot {
@@ -123,6 +126,7 @@ class QwenEngine {
   // and PLE rows (if has_ple) in `h_ple_stage_[stage_slot]`!
   void launch_trunk_and_head(int rows, int ple_slot, bool save_snaps, bool run_head, cudaStream_t s);
   void launch_mtp_step(int rows, cudaStream_t s);
+  void dispatch_moe(const LayerWeightPtrs& lw, int rows, cudaStream_t s);
 
   void run_VerifyOrDecodeRows(const int32_t* h_toks, int rows, int start_pos, bool save_snaps);
   void restore_verify_snapshot(int snap_idx);

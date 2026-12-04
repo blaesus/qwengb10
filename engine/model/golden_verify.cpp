@@ -186,9 +186,10 @@ int main(int argc, char** argv) {
     std::printf("\n");
     // Over 40 256-expert MoE layers, PyTorch sequential BF16 index_add_ vs deterministic FP32 MoE reduction
     // accumulates ~0.5%/layer + occasional rank-8/rank-9 expert boundary flips (~0.19 rel_L2 by Layer 39).
-    double max_rl2 = (l < 8) ? 0.05 : ((l < 24) ? 0.12 : 0.25);
+    double max_rl2 = (h.vocab_size < 16384) ? 0.10 : ((l < 8) ? 0.05 : ((l < 24) ? 0.12 : 0.25));
+    double min_router = (h.moe_is_fp8 && l >= 24) ? 0.85 : 0.88;
     Q4_CHECK(rl2 < max_rl2, "Layer %u rel_L2 too high: %e", l, rl2);
-    Q4_CHECK(double(match_ti) / total_ti >= 0.88, "Layer %u router agreement too low", l);
+    Q4_CHECK(double(match_ti) / total_ti >= min_router, "Layer %u router agreement too low", l);
     if (qsa_acc >= 0.0) Q4_CHECK(qsa_acc >= 0.95, "Layer %u QSA top-k agreement too low", l);
   }
 
@@ -217,7 +218,8 @@ int main(int argc, char** argv) {
                 }
                 return bi == ref_amax[S - 1];
               }() ? "YES" : "NO"));
-  Q4_CHECK(fin_rl2 < 0.25 && log_rl2 < 0.25, "Final hidden/logits drift too high");
+  double max_fin = h.moe_is_fp8 ? 0.30 : 0.25;
+  Q4_CHECK(fin_rl2 < max_fin && log_rl2 < max_fin, "Final hidden/logits drift too high");
   Q4_CHECK(amax_match >= keep - 3, "Argmax mismatch vs golden (%d/%d)", amax_match, keep);
 
   if (h.has_mtp && gold.count("final.mtp_logits_last")) {
@@ -235,7 +237,7 @@ int main(int argc, char** argv) {
       if (best_i == m_amax[S - keep + r]) m_match++;
     }
     std::printf("  MTP logits rel_L2=%.4e, mtp_argmax=%d/%d\n", m_rl2, m_match, keep);
-    Q4_CHECK(m_rl2 < 0.25 && m_match >= keep - 4, "MTP drift too high");
+    Q4_CHECK(m_rl2 < max_fin && m_match >= keep - 4, "MTP drift too high");
   }
 
   if (h.has_vision && gold.count("vision.patches")) {

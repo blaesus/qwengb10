@@ -26,7 +26,10 @@ class PLEStore {
             const int64_t multipliers[3],
             uint32_t ngram_vocab_base,
             uint32_t eos_token_id,
-            size_t cache_bytes = 512ULL << 20);
+            size_t cache_bytes = 512ULL << 20,
+            bool is_fp8 = false,
+            uint16_t weight_scale_bf16 = 0x3f80U,
+            bool ram_resident = false);
 
   PLEContextState initial_state() const {
     return PLEContextState{{static_cast<int32_t>(eos_id_), static_cast<int32_t>(eos_id_)}};
@@ -50,8 +53,14 @@ class PLEStore {
  private:
   void worker_loop();
   void execute_gather(const uint64_t* row_ids, int total_rows, uint16_t* dst_bf16);
+  void unpack_row_to_bf16(const uint8_t* src_row, uint16_t* dst_bf16) const;
 
   int fd_ = -1;
+  bool is_fp8_ = false;
+  bool ram_resident_ = false;
+  uint16_t fp8_lut_[256]{};
+  uint8_t* ram_table_ = nullptr;
+  size_t ram_table_bytes_ = 0;
   int64_t mult_[3]{};
   uint64_t head_sizes_[16]{};
   uint64_t head_offsets_[16]{};

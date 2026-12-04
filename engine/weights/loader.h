@@ -23,6 +23,12 @@ class Q4Weights {
   const uint16_t* bf16(const std::string& name) const {
     return static_cast<const uint16_t*>(ptr(name));
   }
+  const uint8_t* fp8(const std::string& name) const {
+    return static_cast<const uint8_t*>(ptr(name));
+  }
+  const float* fp32(const std::string& name) const {
+    return static_cast<const float*>(ptr(name));
+  }
   const int64_t* i64(const std::string& name) const {
     return static_cast<const int64_t*>(ptr(name));
   }

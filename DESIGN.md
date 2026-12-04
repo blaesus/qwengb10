@@ -1,10 +1,10 @@
 # qwengb10 design
 
-A dedicated, from-scratch inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`) on a single NVIDIA GB10 (48 SMs, `sm_121a`, 121.63 GiB unified LPDDR5x), built in the spirit of [dsgb10](https://github.com/blaesus/dsgb10): C++20/CUDA (`sm_121a` inline PTX, zero vLLM/SGLang/llama.cpp/CUTLASS/FlashInfer runtime dependencies), raw Linux `io_uring` + `O_DIRECT` for n-gram storage on NVMe, and a from-scratch Rust OpenAI-compatible HTTP front-end (`qwenfront`).
+A dedicated, from-scratch inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`c06f0c19`, BF16) and [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (`4d35041f`, block-`[128, 128]` FP8) on a single NVIDIA GB10 (48 SMs, `sm_121a`, 121.63 GiB unified LPDDR5x), built in the spirit of [dsgb10](https://github.com/blaesus/dsgb10): C++20/CUDA (`sm_121a` inline PTX, zero vLLM/SGLang/llama.cpp/CUTLASS/FlashInfer runtime dependencies), raw Linux `io_uring` + `O_DIRECT` (plus `--ple-ram`) for n-gram storage, and a from-scratch Rust OpenAI-compatible HTTP front-end (`qwenfront`).
 
 ## Target
 
-- **Model:** `Qwen/Qwen4-35B-A3B` (`c06f0c19`), native `bfloat16` throughout (zero requantisation: every weight byte served is the checkpoint's exact `bfloat16` value, re-tiled for `sm_121a` tensor-core coalescing and verified by un-tiling back to the safetensor shards).
+- **Models:** `Qwen/Qwen4-35B-A3B` (`c06f0c19`, native `bfloat16`) and `Qwen/Qwen4-35B-A3B-FP8` (`4d35041f`, native `[128, 128]` `e4m3fn` routed MoE experts + `e4m3fn` PLE table, 809 dense/attention/head modules in `bfloat16`) — zero requantisation: every weight byte served is the checkpoint's exact value, re-tiled for `sm_121a` tensor-core coalescing and verified by un-tiling back to the safetensor shards (`1,466/1,466` BF16 tensors and `64,361/64,361` FP8 tensors, `0` bad bytes).
   - **Architecture:** `Qwen4MoeForConditionalGeneration` — 40-layer hybrid text backbone (`10 × (3 × GatedDeltaNet + 1 × QwenSparseAttention)`, each sublayer wrapped in 4-stream gated residual HyperConnections `hc_count=4, hc_lowrank=256`, each FFN a 256-expert top-8 routed + gated shared-expert SwiGLU MoE), Per-Layer N-Gram Embedding (`PLE`) at 1-indexed layer 2 (`layer_idx=1`: 16 prime-hashed bigram/trigram heads totaling `160,003,584 × 128` BF16), 27-layer ViT + 2×2 spatial merger vision encoder, and 1-layer native Multi-Token Prediction (`MTP`) module (`mtp.layers.0`, QSA + 256-expert MoE).
 - **Hardware:** Single NVIDIA GB10, 20 ARMv9 cores (10× Cortex-X925 + 10× Cortex-A725), 121.63 GiB unified memory, 24 MiB L2, CUDA 13.0 (`V13.0.88`), external USB4 SSD + internal PCIe NVMe SSD.
 - **Storage layout:**
@@ -81,7 +81,9 @@ Because 30 of the 40 layers are Gated DeltaNet (`linear_attention`), KV memory s
 | 0 | 1 | 8.0 | 6.76 GB | **28.75 ms** | **34.03–34.32 ms** (`1.18×`) | **29.4 / 29.4 / 29.1 / 29.3** |
 | 1 | 2 | ~14.0 | 9.49 GB | **40.35 ms** | **45.98–47.91 ms** (`1.14×`) | **38.3 / 41.2 / 40.3 / 40.5** |
 | 2 | 3 | ~19.5 | 12.09 GB | **51.40 ms** | **56.82–59.61 ms** (`1.11×`) | **38.2 / 39.9 / 42.7 / 43.0** (`43.7` on 54-tok C++) |
-| 3 | 4 | ~24.5 | 14.57 GB | **61.95 ms** | **66.99–70.56 ms** (`1.08×`) | **35.6 / 37.2 / 36.1 / 39.0** |
+  - **Native FP8 Checkpoint (`Qwen/Qwen4-35B-A3B-FP8`, `36.95 GiB` `.q4w` + `19.07 GiB` PLE):**
+    - Because Qwen keeps all 809 non-routed-expert modules in BF16 (`4.748 GB`), active routed expert bytes halve from `2.013 GB -> 1.022 GB` at `R = 1` -> **`5.770 GB` (`24.53 ms` floor, `40.76 tok/s` ceiling)**. Measured at `k = 0`: **`28.95 ms` (`34.54 tok/s`, `84.7%` of streaming peak)**.
+    - Under `MTP` (`k = 1..3`), each extra verify row's newly unioned routed experts cost half the bytes (`~2.9 ms/draft` instead of `~5.8 ms/draft`), pushing measured `k = 2` throughput to **`50.7 / 51.4 / 52.7 / 52.2 tok/s`** (`54.2 tok/s` on 54-token C++) and cold prefill to **`2,975 tok/s`**!
 
 ## Core Architectural Decisions
 

@@ -147,6 +147,10 @@ struct MoEScratch {
   uint16_t* exp_down_out;  // [max_rows * 8, H] BF16 (deterministic per-(r,k) down_proj output)
   int32_t* tok_perm;       // [max_rows * 8] (prefill bucketed indices)
   int32_t* exp_offsets;    // [E + 1] (prefill CSR offsets)
+  uint8_t* x_fp8 = nullptr;        // [max_rows, H] e4m3 (for FP8 MoE)
+  float* x_scale = nullptr;        // [max_rows, H / 128] FP32
+  uint8_t* inter_fp8 = nullptr;    // [max(E * 16, max_rows * 8), MI] e4m3
+  float* inter_scale = nullptr;    // [max(E * 16, max_rows * 8), MI / 128] FP32
 };
 
 void run_sparse_moe(
@@ -155,6 +159,18 @@ void run_sparse_moe(
     const uint16_t* w_shared_down_tiled,
     const uint16_t* w_exp_gate_up_tiled,
     const uint16_t* w_exp_down_tiled,
+    uint16_t* out_bf16,
+    MoEScratch& sc,
+    cudaStream_t stream);
+
+void run_sparse_moe_fp8(
+    const uint16_t* x, int rows, int H, int E, int top_k, int MI, int SI,
+    const uint16_t* w_shared_and_router_tiled,
+    const uint16_t* w_shared_down_tiled,
+    const uint8_t* w_exp_gate_up_fp8,
+    const float* w_exp_gate_up_scale,
+    const uint8_t* w_exp_down_fp8,
+    const float* w_exp_down_scale,
     uint16_t* out_bf16,
     MoEScratch& sc,
     cudaStream_t stream);

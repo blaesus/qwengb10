@@ -109,7 +109,32 @@ At `k = 0` (`R = 1`), reading `6.761 GB` of active weights at GB10's `235.21 GB/
 | `11,913` | `5,787.1 ms` | **2,058.5 tok/s** |
 | `23,793` | `12,150.8 ms` | **1,958.1 tok/s** |
 
-### 3. Multi-Turn Prefix Snapshot Reuse & Multimodal Vision QA
+### 3. Multi-Turn Prefix Snapshot Reuse & Multimodal Vision QA (BF16)
 
 - **Prefix Snapshot Reuse (`6,018` prompt tokens, `5,997` cached):** Cold TTFT `3,013.8 ms` -> Cached TTFT **`168.3 ms`** (**17.9× speedup**).
 - **Multimodal Vision ViT + 3D Interleaved MRoPE (`256×256` split red/blue PNG, `112` prompt tokens):** Vision TTFT **`276.8 ms`**, greedy output: `"The left half of the image is red and the right half is blue."`
+
+---
+
+## E7. Official `Qwen/Qwen4-35B-A3B-FP8` Mode (`m16n8k32.e4m3` + FP8 PLE)
+
+`Qwen/Qwen4-35B-A3B-FP8` (`4d35041fcd017a5608bd83bb65388757919d029c`, `56.025 GiB`, `64,361` tensors) quantizes only the 41 × 256 routed MoE experts (`F8_E4M3` + `[128, 128]` `F32` `weight_scale_inv`) and the 160M-row PLE table (`F8_E4M3` + `BF16` `weight_scale` = `19.074 GiB`), keeping all 809 dense/attention/router/head modules in `BF16`:
+
+- **Byte-Exact Un-Tiling (`q4w_verify`):** `PASSED: un-tiled and verified 64361/64361 checkpoint tensors (56.025 GiB, 0 bad bytes) in 115.55 s` (`qwen4_fp8.q4w` = `36.953 GiB`: `36.01 GiB` GPU + `0.95 GiB` host).
+- **40-Layer Golden & Invariance (`golden_verify`):**
+  - `Layer 0`: `hc rel_L2 = 8.0653e-03`, router = `342/344` (`99.4%`)
+  - `Layer 1 (FP8 PLE)`: `hc rel_L2 = 1.0716e-02`, router = `341/344` (`99.1%`)
+  - `Layer 3 (QSA)`: `hc rel_L2 = 2.4574e-02`, router = `97.7%`, `qsa_topk = 100.0%`
+  - `Layer 39 (QSA)`: `hc rel_L2 = 1.5927e-01`, `qsa_topk = 100.0%`
+  - Final `lm_head` logits: `rel_L2 = 2.4001e-01`, **greedy argmax = `16/16` (`100%`)**
+  - `MTP k = 0..3`, CUDA Graph = Eager, Prefix Snapshot, and `chunk_size = 7` prefill (`24/24` tokens): **ALL PASSED (`refhash = 0xf453b4a5051dc78b` — identical 24 greedy tokens to BF16!)**.
+- **Measured End-to-End Performance (`./serve.sh` + [bench.py](../bench/bench.py), `--ple-ram`):**
+  - **Decode (`k = 0`):** **`34.54 tok/s`** (`28.95 ms/step` vs `24.53 ms` byte floor = **84.7%** streaming efficiency; short TTFT **`93.7–105.9 ms`**).
+  - **Lossless MTP (`k = 2`):**
+    - **Prose:** **`50.70 tok/s`** (`47.26 ms/step`, `2.40 tok/step`, `acc = 69.8%`) — `EXACT`
+    - **C++20 Code:** **`51.37 tok/s`** (`46.65 ms/step`, `2.40 tok/step`; **`54.19 tok/s`** on 54-tok C++ in `qwengb10 bench`) — `EXACT`
+    - **JSON:** **`52.19 tok/s`** (`47.72 ms/step`, `2.49 tok/step`, `acc = 74.5%`) — `EXACT`
+    - **Agentic (`<tool_call>`):** **`52.71 tok/s`** (`48.29 ms/step`, `2.55 tok/step`, `acc = 79.5%`) — `EXACT`
+  - **Cold Prefill:** `1,473` toks: **`2,975.1 tok/s`** (`495.1 ms`); `5,973` toks: **`2,458.9 tok/s`**; `11,913` toks: **`2,346.2 tok/s`**; `23,793` toks: **`2,215.2 tok/s`**.
+  - **Multi-Turn Prefix Snapshot (`6,018` toks, `5,997` cached):** `2,611.1 ms` cold -> **`133.9 ms`** cached (**19.5× speedup**).
+  - **Multimodal Vision ViT (`256×256` PNG):** **`200.3 ms` TTFT**.
