@@ -14,7 +14,7 @@
 - **Bytes `0..4095`:** `Q4WHeader` (`4096` B, magic `"Q4W1\0\0\0\0"`, version `1`), storing exact model hyperparameters, `layer_types[64]`, PLE prime-table parameters, Vision parameters, and table/data offsets.
 - **Bytes `4096..data_offset`:** Contiguous array of `Q4WTensorEntry` (`128` B each, padded to a 4096-byte page boundary):
   - `char name[64]`
-  - `uint32_t fmt` (`kRawBF16 = 1`, `kTiledBF16 = 2`, `kTiledSwiGLU = 3`, `kTiledSharedMix = 4`, `kRawI64 = 5`)
+  - `uint32_t fmt` (`kRawBF16 = 1`, `kTiledBF16 = 2`, `kTiledSwiGLU = 3`, `kTiledSharedMix = 4`, `kRawI64 = 5`, `kRawFP32 = 6`, `kTiledFP8 = 7`, `kTiledSwiGLUFP8 = 8`)
   - `uint32_t ndim`, `uint64_t shape[4]`
   - `uint64_t offset` (4096-byte aligned in `.q4w`), `uint64_t nbytes`
   - `uint32_t crc32c`, `uint32_t host_only` (`1` for `embed_tokens` and `L1.ple.multipliers`, `0` for GPU-resident weights)
@@ -34,10 +34,11 @@ On Blackwell `sm_121a`, `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` mu
   yields:
   1. **100% coalesced 512-byte warp global loads** (`32 lanes × 16 B = 512 B` per `uint4` transaction), achieving **234.35 GB/s** on `lm_head` (**99.6%** of GB10's 235.21 GB/s `cudaMalloc` streaming ceiling).
   2. **Zero shared-memory shuffles or register permutations** in `k_gemv_tiled` (`rows <= 16`) AND **shared-layout reuse** in the 3-stage `cp.async` `64 × 64 × 64` `k_gemm_tiled` (`rows > 16`).
+- **Block-`[128, 128]` FP8 Tiling (`kTiledFP8` / `kTiledSwiGLUFP8`):** For `Qwen/Qwen4-35B-A3B-FP8`, each `8 × 128` `e4m3fn` tile (`1,024` bytes) packs two 512-byte warp `uint4` loads (`16` FP8 elements/lane × `2` = `32` elements/lane = `128` `K` columns = **one exact `[128, 128]` scale block**), feeding `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` directly without permutes.
 
 ---
 
-## 3. Lossless Sibling Projection Fusions
+## 3. Lossless Sibling Projection Fusions & `TP = 2` Slicing
 
 To minimize kernel launch overhead and read each input activation vector once per sublayer:
 
@@ -50,4 +51,8 @@ To minimize kernel launch overhead and read each input activation vector once pe
 | **MoE Routed Gate/Up** | Per-expert interleaved `gate_up_proj` (`[256, 1024, 2048]`) | `L{i}.moe.exp_gate_up` | `[256, 1024, 2048]` (`kTiledSwiGLU`) |
 | **MoE Routed Down** | Per-expert tiled `down_proj` (`[256, 2048, 512]`) | `L{i}.moe.exp_down` | `[256, 2048, 512]` (`kTiledBF16`) |
 
-Interleaving `gate` (`2*m`) and `up` (`2*m + 1`) rows inside each 8-row `m16n8k16` output tile puts `(acc[0], acc[1])` = `(gate, up)` in the **same thread**, so `silu(gate) * up` fuses directly in registers in the MMA epilogue (`GemvMode::kSwiGLU` / `kSharedMix`) with half the global memory writes.
+Interleaving `gate` (`2*m`) and `up` (`2*m + 1`) rows inside each 8-row `m16n8k16` / `m16n8k32` output tile puts `(acc[0], acc[1])` = `(gate, up)` in the **same thread**, so `silu(gate) * up` fuses directly in registers in the MMA epilogue (`GemvMode::kSwiGLU` / `kSharedMix`) with half the global memory writes.
+
+### Twin-GB10 (`--tp-size 2 --tp-rank 0|1`) Exact Slicing
+
+When `tp_size == 2`, `q4w_convert` slices `lm_head` (`[124160, 2048]`), `GatedDeltaNet` (`in_all [6176, 2048]`, `conv1d [4096, 1, 4]`, `dt_bias [16]`, `A_log [16]`, `out_proj [2048, 2048]`), `QSA` (`in_all [5248, 2048]` with replicated 640-row indexer, `o_proj [2048, 2048]`), `MoE` (`MI_loc = 256, SI_loc = 256`, preserving exact `[128, 128]` FP8 scale blocks), and `PLE` (`8` heads/rank), verified across both ranks via `q4w_verify --q4w-r1 --ple-r1`.

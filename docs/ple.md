@@ -35,6 +35,7 @@ Given token history `hist = [prev_2, prev_1, tok_0, ..., tok_{S-1}]` (initialize
    - During prefill (`chunk_size = 2048` -> `32,768` row lookups), `PLEStore::execute_gather` sorts and deduplicates cache misses by 512B sector before submitting at `QD = 128`.
    - `QwenEngine` double-buffers `h_ple_stage_[0..1]`: while the GPU executes Layers `0..39` of chunk `c`, the background `PLEStore` worker thread gathers chunk `c + 1`'s PLE rows concurrently.
    - During decode/verify (`R = 1..4` tokens = `<= 64` rows, many hitting cache), `PLEStore::start_async` overlaps with host->device token/position setup and finishes in **`0.107–0.219 ms`** (< 0.4% of the `34–57 ms` 40-layer step).
+6. **Twin-GB10 (`TP = 2`) 8-Head Sharding:** Under `--tp-size 2`, Rank 0 stores heads `0..7` (`80,000,960` rows: `19.074 GiB` BF16 / `9.537 GiB` FP8) and Rank 1 stores heads `8..15` (`80,002,624` rows: `19.074 GiB` BF16 / `9.537 GiB` FP8). Both variants fit completely in host RAM (`--ple-ram`) on each GB10 and reconstruct the full `[rows, 2048]` `d_ple_emb_` tensor at Layer 1 via `tp2_allgather_rows_bf16` inside the captured CUDA graph.
 
 ---
 
