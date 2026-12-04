@@ -105,6 +105,8 @@ int main(int argc, char** argv) {
   std::string gold_path;
   int gen_len = 24;
   bool verify_crc = true;
+  bool ple_ram = false;
+  q4::TwinConfig tp_cfg;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--file" || a == "--weights" || a == "--q4w") && i + 1 < argc) q4w_path = argv[++i];
@@ -112,6 +114,15 @@ int main(int argc, char** argv) {
     else if (a == "--golden" && i + 1 < argc) gold_path = argv[++i];
     else if (a == "--gen-len" && i + 1 < argc) gen_len = std::atoi(argv[++i]);
     else if (a == "--no-crc") verify_crc = false;
+    else if (a == "--ple-ram") ple_ram = true;
+    else if (a == "--tp-dev0" && i + 1 < argc) tp_cfg.dev0 = argv[++i];
+    else if (a == "--tp-dev1" && i + 1 < argc) tp_cfg.dev1 = argv[++i];
+    else if (a == "--tp-local-ip0" && i + 1 < argc) tp_cfg.local_ip0 = argv[++i];
+    else if (a == "--tp-local-ip1" && i + 1 < argc) tp_cfg.local_ip1 = argv[++i];
+    else if (a == "--tp-peer-ip0" && i + 1 < argc) tp_cfg.peer_ip0 = argv[++i];
+    else if (a == "--tp-peer-ip1" && i + 1 < argc) tp_cfg.peer_ip1 = argv[++i];
+    else if (a == "--tp-gid-index" && i + 1 < argc) tp_cfg.gid_index = std::atoi(argv[++i]);
+    else if (a == "--tp-port" && i + 1 < argc) tp_cfg.ctrl_port = std::atoi(argv[++i]);
     else q4::die("Unknown arg: %s", a.c_str());
   }
   if (q4w_path.empty() || ple_path.empty() || gold_path.empty()) {
@@ -129,8 +140,10 @@ int main(int argc, char** argv) {
   cfg.max_seq_len = std::max(4096, S + gen_len + 64);
   cfg.prefill_chunk_size = 2048;
   cfg.ple_cache_bytes = 16ULL << 20;
+  cfg.ple_ram_resident = ple_ram;
   cfg.use_cuda_graphs = true;
   cfg.verify_crc = verify_crc;
+  cfg.tp_comm = tp_cfg;
 
   q4::QwenEngine eng;
   eng.init(cfg);

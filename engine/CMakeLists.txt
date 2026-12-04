@@ -23,7 +23,7 @@ find_package(Threads REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 include_directories(${CUDAToolkit_INCLUDE_DIRS})
 
-foreach(dir weights ple kernels model server tests)
+foreach(dir weights ple comm kernels model server tests)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/CMakeLists.txt)
     add_subdirectory(${dir})
   endif()

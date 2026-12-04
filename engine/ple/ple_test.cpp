@@ -36,7 +36,10 @@ int main(int argc, char** argv) {
   const uint16_t ws_bf16 = is_fp8 ? w.bf16("L1.ple.weight_scale")[0] : 0x3f80U;
 
   q4::PLEStore store;
-  store.init(ple_path, mult, h.ngram_vocab_base, h.eos_token_id, 4ULL << 20, is_fp8, ws_bf16);
+  store.init(ple_path, mult, h.ngram_vocab_base, h.eos_token_id, 4ULL << 20, is_fp8, ws_bf16,
+             /*ram_resident=*/false, h.eff_tp(), h.tp_rank);
+  const int n_heads = static_cast<int>(store.local_heads());
+  const int emb_dim = static_cast<int>(store.local_embed_dim());
 
   std::vector<int32_t> seq = {10, 25, 4044, 77, 88, 99, 101, 202, 303, 404, 505, 606, 707, 808, 909, 1010,
                               1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919, 2020, 2121, 2222, 2323, 2424};
@@ -48,19 +51,19 @@ int main(int argc, char** argv) {
   const int N = static_cast<int>(seq.size());
 
   // 1. Full sequence gather
-  std::vector<uint16_t> out_full(N * 2048, 0);
+  std::vector<uint16_t> out_full(N * emb_dim, 0);
   auto ctx_full = store.initial_state();
   store.gather_sync(seq.data(), N, ctx_full, out_full.data());
 
   // 2. Token-by-token incremental gather (tests stateful EOS boundary + cache hits on repeated 10,25,77,88,99!)
-  std::vector<uint16_t> out_inc(N * 2048, 0);
+  std::vector<uint16_t> out_inc(N * emb_dim, 0);
   auto ctx_inc = store.initial_state();
   for (int i = 0; i < N; ++i) {
-    store.gather_sync(&seq[i], 1, ctx_inc, out_inc.data() + i * 2048);
+    store.gather_sync(&seq[i], 1, ctx_inc, out_inc.data() + i * emb_dim);
   }
   int fd = open(ple_path.c_str(), O_RDONLY);
   Q4_CHECK(fd >= 0, "open ple failed");
-  std::vector<uint64_t> row_ids(N * 16);
+  std::vector<uint64_t> row_ids(N * n_heads);
   auto ctx_ref = store.initial_state();
   store.compute_row_ids(seq.data(), N, ctx_ref, row_ids.data());
 
@@ -68,7 +71,7 @@ int main(int argc, char** argv) {
   float f_ws = 1.0f;
   std::memcpy(&f_ws, &u_ws, 4);
 
-  for (int i = 0; i < N * 16; ++i) {
+  for (int i = 0; i < N * n_heads; ++i) {
     uint16_t expected[128];
     if (!is_fp8) {
       Q4_CHECK(pread(fd, expected, 256, row_ids[i] * 256ULL) == 256, "pread failed");
@@ -96,7 +99,8 @@ int main(int argc, char** argv) {
   }
   close(fd);
 
-  std::printf("PASSED ple_test (fp8=%d): %d tokens, full==incremental==pread bit-exact (hits=%llu, misses=%llu)\n",
-              is_fp8 ? 1 : 0, N, (unsigned long long)store.hits(), (unsigned long long)store.misses());
+  std::printf("PASSED ple_test (fp8=%d, tp=%u/%u): %d tokens, full==incremental==pread bit-exact (hits=%llu, misses=%llu)\n",
+              is_fp8 ? 1 : 0, h.tp_rank, h.eff_tp(), N,
+              (unsigned long long)store.hits(), (unsigned long long)store.misses());
   return 0;
 }

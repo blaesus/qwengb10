@@ -60,3 +60,14 @@ HTTP / OpenAI Client (SSE or JSON, text / tools / reasoning / base64 images)
 - Supports greedy (`temperature == 0`), `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, and `repetition_penalty` with stateless Philox-style 64-bit counter RNG.
 - `verify_speculative_step`: Implements exact greedy matching (`argmax(target_j) == draft_j`) for `T = 0` and exact rejection sampling (`u < min(1, p_target / p_draft)`, resampling from `normalize(max(0, p_target - p_draft))` on first rejection, or sampling bonus token `k + 1` from `p_target[k]` if all `k` drafts accept) for `T > 0`.
 - When `acc < k`, `QwenEngine::restore_verify_snapshot(acc)` restores the exact post-row-`acc` `GatedDeltaNet` (`fp32` SSM + `conv1d`), `PLE` (`state_9` + 2-token `ple_ctx`), and `QSA` tail states via a `61.6 MiB` GPU->GPU copy (`~0.26 ms`), **never re-running the 40-layer trunk**.
+
+---
+
+## 3. Twin-GB10 (`TP = 2`) ConnectX-7 RoCE v2 Collectives (`engine/comm/`)
+
+- **Zero-Relay Dual-Domain RDMA (`TwinComm`):** Allocates a single triple-buffered (`kTpSlots = 3`) pinned region on the host NUMA node via CUDA Driver API `cuMemCreate` (`CU_MEM_LOCATION_TYPE_HOST_NUMA`), mapped into GPU and CPU virtual address spaces at one address and registered on both PCIe x4 Gen5 functions of the ConnectX-7 NIC (`ibv_reg_mr` without relaxed ordering).
+- **100% CUDA-Graph-Capturable Device Collectives (`tp2.cu`):**
+  - `tp2_allreduce_bf16`: For decode/verify (`nbytes <= 16 KiB`), a **single 256-thread CTA** writes `send[s % 3]`, rings the CPU proxy doorbell via `st.release.sys.global.u64`, spins on both domain arrival flags (`ld.acquire.sys.global.u64`), loads `src[0]` and `src[1]` with `ld.global.cv` (`__ldcv`) to bypass stale L1/L2 lines across slot reuse, and sums `(Rank 0 + Rank 1)` in fixed FP32 order before rounding to BF16 (`6.51 µs` at `4 KiB`, `8.74 µs` at `12 KiB`).
+  - `tp2_allgather_rows_bf16`: Concatenates `[rows, half_cols]` from Rank 0 and Rank 1 into `[rows, 2 * half_cols]` for Layer 1's 8-head PLE shards (`half_cols = 1024`) and `lm_head` (`half_cols = 124,160`, `24.52 µs` at `1` row).
+  - Payloads `>= 4 KiB` stripe `[0, h)` on PCIe domain 0 and `[h, n)` on PCIe domain 1 simultaneously after an AArch64 `dmb osh` barrier on the pinned Cortex-X925 proxy thread (`16.97 GB/s` per direction = `33.94 GB/s` bidirectional on `8 MiB` prefill chunks).
+- **Autonomous Lockstep Worker (`qwengb10 worker`):** Rank 0 broadcasts compact control-plane commands (`kResetSession`, `kSetOptions`, `kGenerate`, `kDebugPrefill`, `kShutdown`) over the TCP bootstrap socket; because every collective reduces in fixed `(0, 1)` FP32 order and both ranks run deterministic Philox sampling with identical nonces, Rank 0 and Rank 1 execute identical prefill chunks, MTP drafts, speculative verifications, and prefix-cache restores in lockstep.

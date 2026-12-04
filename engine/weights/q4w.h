@@ -83,7 +83,11 @@ struct alignas(4096) Q4WHeader {
   uint8_t layer_types[64];  // 0 = linear_attention, 1 = full_attention (QSA)
   uint32_t moe_is_fp8;      // 1 if routed MoE experts are block-[128,128] FP8 (e4m3fn)
   uint32_t ple_is_fp8;      // 1 if PLE n-gram table is FP8 (128 B/row + BF16 weight_scale)
-  uint8_t reserved[3712];
+  uint32_t tp_size;         // 0 or 1 = single GPU, 2 = twin GB10 TP=2
+  uint32_t tp_rank;         // 0 .. tp_size - 1
+  uint8_t reserved[3704];
+
+  uint32_t eff_tp() const { return tp_size > 1 ? tp_size : 1u; }
 };
 static_assert(sizeof(Q4WHeader) == 4096, "Q4WHeader must be 4096 bytes");
 

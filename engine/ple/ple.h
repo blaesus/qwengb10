@@ -29,7 +29,12 @@ class PLEStore {
             size_t cache_bytes = 512ULL << 20,
             bool is_fp8 = false,
             uint16_t weight_scale_bf16 = 0x3f80U,
-            bool ram_resident = false);
+            bool ram_resident = false,
+            uint32_t tp_size = 1,
+            uint32_t tp_rank = 0);
+
+  uint32_t local_heads() const { return head_end_ - head_begin_; }
+  uint32_t local_embed_dim() const { return (head_end_ - head_begin_) * 128u; }
 
   PLEContextState initial_state() const {
     return PLEContextState{{static_cast<int32_t>(eos_id_), static_cast<int32_t>(eos_id_)}};
@@ -58,6 +63,9 @@ class PLEStore {
   int fd_ = -1;
   bool is_fp8_ = false;
   bool ram_resident_ = false;
+  uint32_t head_begin_ = 0;
+  uint32_t head_end_ = 16;
+  uint64_t row_base_offset_ = 0;
   uint16_t fp8_lut_[256]{};
   uint8_t* ram_table_ = nullptr;
   size_t ram_table_bytes_ = 0;

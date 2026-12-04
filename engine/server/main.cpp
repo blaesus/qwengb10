@@ -1,7 +1,8 @@
 // `qwengb10`: Dedicated Qwen4-35B-A3B GB10 inference daemon & CLI benchmark runner.
 // Subcommands:
-//   qwengb10 serve --weights FILE.q4w --ple PLE.bin [--socket PATH] [--max-seq N] [--chunk-size N] [--ple-cache-mb N] [--mtp K] [--model-name NAME]
-//   qwengb10 bench --weights FILE.q4w --ple PLE.bin [--tokens-json FILE.json | --prompt-len N] [--gen-len N] [--mtp 0,1,2,3] [--warmup N]
+//   qwengb10 serve  --weights FILE.q4w --ple PLE.bin [--socket PATH] [--max-seq N] [--chunk-size N] [--ple-ram] [--mtp K] [--tp-*]
+//   qwengb10 worker --weights FILE_R1.q4w --ple PLE_R1.bin [--max-seq N] [--chunk-size N] [--ple-ram] [--tp-*]
+//   qwengb10 bench  --weights FILE.q4w --ple PLE.bin [--tokens-json FILE.json | --prompt-len N] [--gen-len N] [--mtp 0,1,2,3] [--tp-*]
 #include <arpa/inet.h>
 #include <csignal>
 #include <fcntl.h>
@@ -320,9 +321,12 @@ class EngineDaemon {
       bool was_cancelled = false;
 
       auto on_tok = [&](int32_t tok) -> bool {
+        if (was_cancelled) {
+          return eng_.is_tp2();
+        }
         if (job.conn->closed.load() || is_cancelled(req_id)) {
           was_cancelled = true;
-          return false;
+          return eng_.is_tp2();
         }
         uint8_t tbuf[sizeof(proto::TokensFixed) + 4];
         proto::TokensFixed tf{req_id, 1};
@@ -330,7 +334,7 @@ class EngineDaemon {
         std::memcpy(tbuf + sizeof(tf), &tok, 4);
         if (!job.conn->send_frame(proto::kTokens, tbuf, sizeof(tbuf))) {
           was_cancelled = true;
-          return false;
+          return eng_.is_tp2();
         }
         streamed_tokens++;
         return true;
@@ -388,6 +392,19 @@ std::vector<int> parse_csv_ints(const std::string& s) {
   return out;
 }
 
+bool parse_tp_flag(const std::string& a, int& i, int argc, char** argv, TwinConfig& tc) {
+  if (a == "--tp-dev0" && i + 1 < argc) { tc.dev0 = argv[++i]; return true; }
+  if (a == "--tp-dev1" && i + 1 < argc) { tc.dev1 = argv[++i]; return true; }
+  if (a == "--tp-local-ip0" && i + 1 < argc) { tc.local_ip0 = argv[++i]; return true; }
+  if (a == "--tp-local-ip1" && i + 1 < argc) { tc.local_ip1 = argv[++i]; return true; }
+  if (a == "--tp-peer-ip0" && i + 1 < argc) { tc.peer_ip0 = argv[++i]; return true; }
+  if (a == "--tp-peer-ip1" && i + 1 < argc) { tc.peer_ip1 = argv[++i]; return true; }
+  if (a == "--tp-gid-index" && i + 1 < argc) { tc.gid_index = std::stoi(argv[++i]); return true; }
+  if (a == "--tp-port" && i + 1 < argc) { tc.ctrl_port = std::stoi(argv[++i]); return true; }
+  if (a == "--tp-proxy-cpu" && i + 1 < argc) { tc.proxy_cpu = std::stoi(argv[++i]); return true; }
+  return false;
+}
+
 int run_serve(int argc, char** argv) {
   EngineConfig cfg;
   std::string sock_path = proto::kDefaultSocket;
@@ -406,6 +423,7 @@ int run_serve(int argc, char** argv) {
     else if (a == "--mtp" && i + 1 < argc) default_mtp = std::stoi(argv[++i]);
     else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
     else if (a == "--no-crc") cfg.verify_crc = false;
+    else if (parse_tp_flag(a, i, argc, argv, cfg.tp_comm)) {}
     else die("Unknown serve option: %s", a.c_str());
   }
   Q4_CHECK(!cfg.q4w_path.empty(), "Usage: qwengb10 serve --weights FILE.q4w [--ple PLE.bin] [--socket SOCK]");
@@ -482,6 +500,8 @@ int run_bench(int argc, char** argv) {
     else if (a == "--chunk-size" && i + 1 < argc) cfg.prefill_chunk_size = std::stoi(argv[++i]);
     else if (a == "--ple-cache-mb" && i + 1 < argc) cfg.ple_cache_bytes = size_t(std::stoull(argv[++i])) << 20;
     else if (a == "--ple-ram") cfg.ple_ram_resident = true;
+    else if (a == "--no-crc") cfg.verify_crc = false;
+    else if (parse_tp_flag(a, i, argc, argv, cfg.tp_comm)) {}
     else die("Unknown bench option: %s", a.c_str());
   }
   Q4_CHECK(!cfg.q4w_path.empty(), "Usage: qwengb10 bench --weights FILE.q4w [--ple PLE.bin] ...");
@@ -532,16 +552,38 @@ int run_bench(int argc, char** argv) {
   return 0;
 }
 
+int run_worker(int argc, char** argv) {
+  EngineConfig cfg;
+  for (int i = 2; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--weights" && i + 1 < argc) cfg.q4w_path = argv[++i];
+    else if (a == "--ple" && i + 1 < argc) cfg.ple_path = argv[++i];
+    else if (a == "--max-seq" && i + 1 < argc) cfg.max_seq_len = std::stoi(argv[++i]);
+    else if (a == "--chunk-size" && i + 1 < argc) cfg.prefill_chunk_size = std::stoi(argv[++i]);
+    else if (a == "--ple-cache-mb" && i + 1 < argc) cfg.ple_cache_bytes = size_t(std::stoull(argv[++i])) << 20;
+    else if (a == "--ple-ram") cfg.ple_ram_resident = true;
+    else if (a == "--no-crc") cfg.verify_crc = false;
+    else if (parse_tp_flag(a, i, argc, argv, cfg.tp_comm)) {}
+    else die("Unknown worker option: %s", a.c_str());
+  }
+  Q4_CHECK(!cfg.q4w_path.empty(), "Usage: qwengb10 worker --weights FILE_R1.q4w [--ple PLE_R1.bin] [--tp-*]");
+  QwenEngine eng;
+  eng.init(cfg);
+  eng.run_worker_loop();
+  return 0;
+}
+
 }  // namespace
 }  // namespace q4
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "Usage: qwengb10 <serve|bench> [options]\n");
+    std::fprintf(stderr, "Usage: qwengb10 <serve|worker|bench> [options]\n");
     return 1;
   }
   std::string cmd = argv[1];
   if (cmd == "serve") return q4::run_serve(argc, argv);
+  if (cmd == "worker") return q4::run_worker(argc, argv);
   if (cmd == "bench") return q4::run_bench(argc, argv);
-  q4::die("Unknown subcommand '%s' (expected 'serve' or 'bench')", cmd.c_str());
+  q4::die("Unknown subcommand '%s' (expected 'serve', 'worker', or 'bench')", cmd.c_str());
 }

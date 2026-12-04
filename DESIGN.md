@@ -1,6 +1,6 @@
 # qwengb10 design
 
-A dedicated, from-scratch inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`c06f0c19`, BF16) and [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (`4d35041f`, block-`[128, 128]` FP8) on a single NVIDIA GB10 (48 SMs, `sm_121a`, 121.63 GiB unified LPDDR5x), built in the spirit of [dsgb10](https://github.com/blaesus/dsgb10): C++20/CUDA (`sm_121a` inline PTX, zero vLLM/SGLang/llama.cpp/CUTLASS/FlashInfer runtime dependencies), raw Linux `io_uring` + `O_DIRECT` (plus `--ple-ram`) for n-gram storage, and a from-scratch Rust OpenAI-compatible HTTP front-end (`qwenfront`).
+A dedicated, from-scratch inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`c06f0c19`, BF16) and [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (`4d35041f`, block-`[128, 128]` FP8) on single NVIDIA GB10 (`TP = 1`) and twin NVIDIA GB10 (`TP = 2` over 200G ConnectX-7 RDMA) systems (48 SMs `sm_121a`, 121.63 GiB unified LPDDR5x per box), built in the spirit of [dsgb10](https://github.com/blaesus/dsgb10): C++20/CUDA (`sm_121a` inline PTX, zero vLLM/SGLang/llama.cpp/NCCL/CUTLASS/FlashInfer runtime dependencies), raw `ibverbs` RoCE v2 RDMA, raw Linux `io_uring` + `O_DIRECT` (plus `--ple-ram`), and a from-scratch Rust OpenAI-compatible HTTP front-end (`qwenfront`).
 
 ## Target
 
@@ -27,6 +27,7 @@ Measured directly on GB10 (`micro/gb10_bench`, `micro/ple_iobench`):
 | Tiled BF16 GEMV (`lm_head` `[248320, 2048]`, 1.017 GB) | `R=1`: **234.35 GB/s** (99.6%), `R=2`: **233.22 GB/s**, `R=4`: **231.19 GB/s**, `R=8`: **229.07 GB/s** |
 | External USB4 SSD `O_DIRECT` + `io_uring` (512B reads) | 16 reads: **0.275 ms**; 64 reads: **1.123 ms**; `QD=128`: **82.7 kIOPS** |
 | Internal PCIe NVMe `O_DIRECT` + `io_uring` (512B reads) | 16 reads: **0.107 ms** (`2.6×`); 64 reads: **0.219 ms** (`5.1×`); `QD=128`: **709.1 kIOPS** (`8.6×`, `363.1 MB/s`) |
+| Dual-domain 200G ConnectX-7 RoCE v2 (`tp2_bench`, CUDA Graph) | `4 KiB` all-reduce: **6.51 µs**; `12 KiB` all-reduce: **8.74 µs**; `248 KiB` all-gather: **24.52 µs**; `8 MiB` all-reduce: **16.97 GB/s/dir** (`33.94 GB/s` full-duplex) |
 
 ## Exact Byte & Memory Budgets
 
@@ -84,6 +85,10 @@ Because 30 of the 40 layers are Gated DeltaNet (`linear_attention`), KV memory s
   - **Native FP8 Checkpoint (`Qwen/Qwen4-35B-A3B-FP8`, `36.95 GiB` `.q4w` + `19.07 GiB` PLE):**
     - Because Qwen keeps all 809 non-routed-expert modules in BF16 (`4.748 GB`), active routed expert bytes halve from `2.013 GB -> 1.022 GB` at `R = 1` -> **`5.770 GB` (`24.53 ms` floor, `40.76 tok/s` ceiling)**. Measured at `k = 0`: **`28.95 ms` (`34.54 tok/s`, `84.7%` of streaming peak)**.
     - Under `MTP` (`k = 1..3`), each extra verify row's newly unioned routed experts cost half the bytes (`~2.9 ms/draft` instead of `~5.8 ms/draft`), pushing measured `k = 2` throughput to **`50.7 / 51.4 / 52.7 / 52.2 tok/s`** (`54.2 tok/s` on 54-token C++) and cold prefill to **`2,975 tok/s`**!
+  - **Twin-GB10 (`TP = 2` over 200G Dual-Domain ConnectX-7 RoCE v2, `--ple-ram`):**
+    - Replicated bytes read per step per rank (`HyperConnections` `0.676 GB` + `PLE` kv/norms `0.042 GB` + `QSA` indexer `0.026 GB` + `MoE` routers `0.042 GB`) = **`0.786 GB`**, while all sharded weights (`GatedDeltaNet`, `QSA` QKV/O, `shared_expert`, `256` routed experts `MI_loc = 256`, `lm_head`) halve:
+      - **BF16 `TP = 2` (`k = 0`):** `0.786 + 2.988 = 3.774 GB` (`16.05 ms` memory floor) + `0.55 ms` RDMA (`80 × 6.51 µs + 24.5 µs`) = **`16.59 ms` floor**. Measured: **`21.11 ms` (`47.38 tok/s`, `1.61×` single-GB10)**; with lossless `MTP k = 2`: **`67.3–70.9 tok/s`** (`1.65–1.76×`), cold prefill **`3,579 tok/s`**.
+      - **FP8 `TP = 2` (`k = 0`):** `0.786 + 2.492 = 3.278 GB` (`13.94 ms` memory floor) + `0.55 ms` RDMA = **`14.49 ms` floor**. Measured: **`18.55 ms` (`53.90 tok/s`, `1.56×` single-GB10)**; with lossless `MTP k = 2`: **`79.5–85.5 tok/s`** (`2.91×` single-GB10 `k=0` BF16!), cold prefill **`4,261 tok/s`**.
 
 ## Core Architectural Decisions
 
@@ -99,6 +104,7 @@ Because 30 of the 40 layers are Gated DeltaNet (`linear_attention`), KV memory s
 6. **Exact MTP speculative decoding (`k=1..3`, lossless).** Both greedy and sampled decoding use exact speculative verification (rejection sampling with residual distribution `max(0, p_target - p_draft)` for `T > 0`, exact argmax match for `T = 0`). Because `GatedDeltaNet` and `conv1d` states are small (`61.6 MiB` total), pre-verify recurrent states for the last step are snapshotted in `< 0.3 ms` on device and rolled back cleanly on partial draft rejection!
 7. **Rust front-end (`qwenfront`) with exact segment-based anti-injection encoding.** Ports `Qwen4Tokenizer` (`tiktoken.model` + 276 special slots = `248,320` vocab), `Qwen4ChatEncoder` (`encoding_qwen4.py`: `allow_special` per-segment anti-injection, thinking controls `off`/`low`/`high`/`xhigh`, `preserve_thinking`, tool-result reordering, XML `<tool_call>` streaming parser), and `Qwen4VLProcessor` image/video patch packing, talking to `qwengb10` over a Unix domain socket with token-prefix session caching.
 8. **Page cache discipline on GB10.** On unified memory, CUDA allocations only see free pages, not Linux page cache ([dsgb10](https://github.com/blaesus/dsgb10) finding). Weight loading uses `O_DIRECT` (or `posix_fadvise(POSIX_FADV_DONTNEED)` per chunk during load), and all KV/state/scratch/graph pools are pre-allocated once at startup.
+9. **Tensor-sharded `TP = 2` (`MI_loc = 256`) over CUDA-graph-capturable ConnectX-7 RoCE v2 RDMA (`engine/comm/`).** Every `Qwen4-35B-A3B` dimension divides cleanly by 2 including `[128, 128]` FP8 block scales (`MI_loc = 256 = 2 × 128`, `NV = 16`, `NQ = 8, NKV = 1`, `V_loc = 124,160`, `8` PLE heads/rank). Tensor-sharding MoE (`MI_loc = 256`) guarantees exact 50% / 50% load balance on every token (avoiding `EP = 2`'s `Binomial(8, 0.5)` `27%` load skew) and fuses shared + routed expert reductions into a single `4 KiB` (`6.51 µs`) all-reduce. Host-NUMA pinned buffers (`cuMemCreate`, `CU_MEM_LOCATION_TYPE_HOST_NUMA`) registered across both ConnectX-7 PCIe domains (`ibv_reg_mr`, strict ordering) allow a pinned Cortex-X925 proxy thread (`dmb osh` + inline 16B arrival flags) to drive RDMA writes while GPU kernels read `ld.global.cv` and sum in fixed `(Rank 0 + Rank 1)` FP32 order — keeping all 11 CUDA Graphs intact and both ranks 100% bit-identical.
 
 ## Milestones
 

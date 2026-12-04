@@ -1,5 +1,5 @@
 // Core Qwen4-35B-A3B inference engine: 40-layer hybrid GatedDeltaNet + QSA + PLE + 256-expert MoE + MTP + Vision,
-// with CUDA graphs, async O_DIRECT PLE prefetch, exact prefix snapshots, and lossless MTP speculation.
+// with CUDA graphs, async O_DIRECT / RAM PLE, exact prefix snapshots, lossless MTP speculation, and Twin GB10 TP=2.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "comm/tp2.h"
 #include "kernels/kernels.h"
 #include "ple/ple.h"
 #include "weights/loader.h"
@@ -24,6 +25,7 @@ struct EngineConfig {
   bool ple_ram_resident = false;
   bool use_cuda_graphs = true;
   bool verify_crc = true;
+  TwinConfig tp_comm{};
 };
 
 struct MultimodalInput {
@@ -69,13 +71,13 @@ struct PrefixSnapshot {
   int64_t mrope_delta = 0;
   int mtp_synced_pos = 0;
   PLEContextState ple_ctx{};
-  std::vector<float> host_ssm;       // [num_lin * 32 * 128 * 128]
-  std::vector<uint16_t> host_lconv;  // [num_lin * 3 * 8192]
+  std::vector<float> host_ssm;       // [num_lin * nv_loc * 128 * 128]
+  std::vector<uint16_t> host_lconv;  // [num_lin * 3 * lin_c_dim]
   std::vector<uint16_t> host_pconv;  // [9 * 4 * H]
   std::vector<uint16_t> host_qtail;  // [(num_qsa + has_mtp) * 1024]
   std::vector<uint16_t> last_hc;     // [4 * H]
-  std::vector<std::vector<uint16_t>> host_k;   // per QSA(+MTP) layer: [len * 2 * 256]
-  std::vector<std::vector<uint16_t>> host_v;   // per QSA(+MTP) layer: [len * 2 * 256]
+  std::vector<std::vector<uint16_t>> host_k;   // per QSA(+MTP) layer: [len * nkv_loc * 256]
+  std::vector<std::vector<uint16_t>> host_v;   // per QSA(+MTP) layer: [len * nkv_loc * 256]
   std::vector<std::vector<uint16_t>> host_ik;  // per QSA(+MTP) layer: [(len/4) * 128]
 };
 
@@ -91,8 +93,14 @@ class QwenEngine {
 
   const Q4WHeader& hdr() const { return weights_.hdr(); }
   const Q4Weights& weights() const { return weights_; }
-  void set_use_cuda_graphs(bool v) { cfg_.use_cuda_graphs = v; }
-  void set_prefill_chunk_size(int cs) { cfg_.prefill_chunk_size = cs; }
+  bool is_tp2() const { return comm_ != nullptr; }
+
+  void set_use_cuda_graphs(bool v);
+  void set_prefill_chunk_size(int cs);
+
+  // Rank 1 lockstep worker loop (receives RPC commands from Rank 0 until shutdown).
+  void run_worker_loop();
+  void shutdown_workers();
 
   // Run full streaming generation for a request, invoking `on_token(tok_id)` as each token is produced.
   // Reuses exact prefix snapshots automatically for text-only multi-turn conversations!
@@ -120,13 +128,12 @@ class QwenEngine {
   void bind_weights();
   void allocate_buffers();
   void capture_graphs();
+  void sync_options_rpc();
 
-  // Execute main 40-layer trunk + hc_mixer + optional lm_head on `rows` tokens starting at `*d_start_pos_`
-  // Input embeddings must already be in `d_embeds_` [rows, H], cos/sin in `d_cos_`, `d_sin_`,
-  // and PLE rows (if has_ple) in `h_ple_stage_[stage_slot]`!
   void launch_trunk_and_head(int rows, int ple_slot, bool save_snaps, bool run_head, cudaStream_t s);
   void launch_mtp_step(int rows, cudaStream_t s);
   void dispatch_moe(const LayerWeightPtrs& lw, int rows, cudaStream_t s);
+  void run_lm_head(const uint16_t* d_x, int rows, uint16_t* d_logits_out, cudaStream_t s);
 
   void run_VerifyOrDecodeRows(const int32_t* h_toks, int rows, int start_pos, bool save_snaps);
   void restore_verify_snapshot(int snap_idx);
@@ -136,7 +143,23 @@ class QwenEngine {
   EngineConfig cfg_;
   Q4Weights weights_;
   PLEStore ple_;
+  std::unique_ptr<TwinComm> comm_;
   cudaStream_t stream_ = nullptr;
+  bool init_done_ = false;
+  bool in_top_op_ = false;
+  bool workers_stopped_ = false;
+
+  // TP-adjusted local dimensions
+  uint32_t tp_ = 1;
+  uint32_t nv_loc_ = 32;
+  uint32_t lin_c_dim_ = 8192;
+  uint32_t nq_loc_ = 16;
+  uint32_t nkv_loc_ = 2;
+  uint32_t qsa_kv_elems_ = 512;
+  uint32_t mi_loc_ = 512;
+  uint32_t si_loc_ = 512;
+  uint32_t v_loc_ = 248320;
+  uint32_t ple_loc_ = 2048;
 
   std::vector<LayerWeightPtrs> layers_;
   LayerWeightPtrs mtp_layer_{};
@@ -154,18 +177,18 @@ class QwenEngine {
   std::vector<PrefixSnapshot> snapshots_;
 
   // Persistent GPU KV & recurrent state buffers
-  std::vector<uint16_t*> d_k_cache_;      // [num_qsa + 1][max_seq, 2, 256]
-  std::vector<uint16_t*> d_v_cache_;      // [num_qsa + 1][max_seq, 2, 256]
+  std::vector<uint16_t*> d_k_cache_;      // [num_qsa + 1][max_seq, nkv_loc, 256]
+  std::vector<uint16_t*> d_v_cache_;      // [num_qsa + 1][max_seq, nkv_loc, 256]
   std::vector<uint16_t*> d_idx_k_cache_;  // [num_qsa + 1][max_seq/4, 128]
   uint16_t* d_qsa_tails_ = nullptr;       // [num_qsa + 1, 1024] (k:512, cos:256, sin:256)
-  float* d_ssm_states_ = nullptr;         // [num_lin, 32, 128, 128]
-  uint16_t* d_lin_convs_ = nullptr;       // [num_lin, 3, 8192]
+  float* d_ssm_states_ = nullptr;         // [num_lin, nv_loc, 128, 128]
+  uint16_t* d_lin_convs_ = nullptr;       // [num_lin, 3, lin_c_dim]
   uint16_t* d_ple_conv_ = nullptr;        // [9, 4 * H]
 
   // Verify per-row rollback snapshots (kMaxVerify = 4 rows)
   static constexpr int kMaxVerify = 4;
-  float* d_ssm_snaps_ = nullptr;          // [num_lin, kMaxVerify, 32, 128, 128]
-  uint16_t* d_lconv_snaps_ = nullptr;     // [num_lin, kMaxVerify, 3, 8192]
+  float* d_ssm_snaps_ = nullptr;          // [num_lin, kMaxVerify, nv_loc, 128, 128]
+  uint16_t* d_lconv_snaps_ = nullptr;     // [num_lin, kMaxVerify, 3, lin_c_dim]
   uint16_t* d_pconv_snaps_ = nullptr;     // [kMaxVerify, 9, 4 * H]
   uint16_t* d_qtail_snaps_ = nullptr;     // [num_qsa + 1, kMaxVerify, 1024]
   uint16_t* d_mtp_tail_backup_ = nullptr; // [1024]
@@ -178,8 +201,9 @@ class QwenEngine {
   int32_t* d_seen_counts_ = nullptr;
   int32_t* d_sample_tok_ = nullptr;       // [8]
 
-  uint16_t* h_ple_stage_[2] = {nullptr, nullptr};  // Double-buffered pinned PLE rows [chunk, ple_dim]
-  uint16_t* d_ple_emb_ = nullptr;         // [chunk, ple_dim] device buffer for cp.async GEMM/GEMV
+  uint16_t* h_ple_stage_[2] = {nullptr, nullptr};  // Double-buffered pinned PLE rows [chunk, ple_loc]
+  uint16_t* d_ple_emb_local_ = nullptr;   // [chunk, ple_loc] local PLE shard on GPU (TP=2)
+  uint16_t* d_ple_emb_ = nullptr;         // [chunk, ple_dim] full 16-head PLE embedding on GPU
   uint16_t* d_embeds_ = nullptr;          // [chunk, H]
   uint16_t* d_hc_ = nullptr;              // [chunk, 4 * H]
   uint16_t* d_last_hc_ = nullptr;         // [kMaxVerify, 4 * H]
@@ -196,16 +220,17 @@ class QwenEngine {
   uint16_t* d_ple_kv_ = nullptr;          // [chunk, 5 * H]
   uint16_t* d_ple_gv_ = nullptr;          // [chunk, 4 * H]
   uint16_t* d_ple_gvn_ = nullptr;         // [chunk, 4 * H]
-  uint16_t* d_lin_in_ = nullptr;          // [chunk, 12352]
-  uint16_t* d_lin_qkv_ = nullptr;         // [chunk, 8192]
-  float* d_lin_bg_ = nullptr;             // [chunk, 64]
-  uint16_t* d_lin_vout_ = nullptr;        // [chunk, 4096]
-  uint16_t* d_qsa_in_ = nullptr;          // [chunk, 9856]
-  uint16_t* d_qsa_q_ = nullptr;           // [chunk, 4096]
+  uint16_t* d_lin_in_ = nullptr;          // [chunk, lin_in_dim]
+  uint16_t* d_lin_qkv_ = nullptr;         // [chunk, lin_c_dim]
+  float* d_lin_bg_ = nullptr;             // [chunk, 2 * nv_loc]
+  uint16_t* d_lin_vout_ = nullptr;        // [chunk, nv_loc * 128]
+  uint16_t* d_qsa_in_ = nullptr;          // [chunk, qsa_in_dim]
+  uint16_t* d_qsa_q_ = nullptr;           // [chunk, nq_loc * 256]
   uint16_t* d_qsa_iq_ = nullptr;          // [chunk, 512]
   float* d_qsa_scores_ = nullptr;         // [chunk, max_seq / 4]
   int32_t* d_qsa_topk_ = nullptr;         // [chunk, budget + 4]
-  uint16_t* d_qsa_aout_ = nullptr;        // [chunk, 4096]
+  uint16_t* d_qsa_aout_ = nullptr;        // [chunk, nq_loc * 256]
+  uint16_t* d_logits_local_ = nullptr;    // [16, v_loc] (TP=2)
   uint16_t* d_logits_ = nullptr;          // [kMaxVerify, V]
   uint16_t* d_mtp_logits_ = nullptr;      // [kMaxVerify, V]
   float* d_draft_probs_ = nullptr;        // [kMaxVerify, V]

@@ -97,7 +97,8 @@ void run_gated_deltanet(
     uint16_t* scratch_in_all, uint16_t* scratch_qkv, float* scratch_bg, uint16_t* scratch_vout,
     cudaStream_t stream,
     uint16_t* conv_snaps = nullptr,
-    float* ssm_snaps = nullptr);
+    float* ssm_snaps = nullptr,
+    int num_v_heads = 32);
 
 // 4. Interleaved MRoPE & Qwen Sparse Attention (10 main + 1 MTP layers)
 // Compute cos/sin [rows, 64] BF16 either from explicit 3D pos_ids [3, rows] (prefill/vision)
@@ -129,7 +130,9 @@ void run_qsa_attention(
     float* scratch_scores, int32_t* scratch_topk, float* scratch_attn_partial, uint16_t* scratch_attn_out,
     int max_seq_alloc,
     cudaStream_t stream,
-    uint16_t* tail_snaps = nullptr);
+    uint16_t* tail_snaps = nullptr,
+    int q_heads = 16,
+    int kv_heads = 2);
 
 // 5. Sparse MoE (256 experts, top-8 + gated shared expert)
 struct MoEScratch {

@@ -74,7 +74,9 @@ void PLEStore::unpack_row_to_bf16(const uint8_t* src_row, uint16_t* dst_bf16) co
 
 void PLEStore::init(const std::string& ple_bin_path, const int64_t multipliers[3],
                     uint32_t ngram_vocab_base, uint32_t eos_token_id, size_t cache_bytes,
-                    bool is_fp8, uint16_t weight_scale_bf16, bool ram_resident) {
+                    bool is_fp8, uint16_t weight_scale_bf16, bool ram_resident,
+                    uint32_t tp_size, uint32_t tp_rank) {
+  Q4_CHECK(tp_size == 1 || tp_size == 2, "PLEStore supports tp_size 1 or 2");
   is_fp8_ = is_fp8;
   ram_resident_ = ram_resident;
   if (is_fp8_) {
@@ -93,6 +95,9 @@ void PLEStore::init(const std::string& ple_bin_path, const int64_t multipliers[3
     head_offsets_[h] = off;
     off += head_sizes_[h];
   }
+  head_begin_ = (tp_size == 1) ? 0u : (tp_rank * 8u);
+  head_end_ = (tp_size == 1) ? 16u : ((tp_rank + 1u) * 8u);
+  row_base_offset_ = head_offsets_[head_begin_];
 
   if (ram_resident_) {
     double t0 = monotonic_sec();
@@ -158,12 +163,11 @@ void PLEStore::compute_row_ids(const int32_t* token_ids, int num_tokens,
     uint64_t mix2 = static_cast<uint64_t>(s0 * mult_[0]) ^ static_cast<uint64_t>(s1 * mult_[1]);
     uint64_t mix3 = mix2 ^ static_cast<uint64_t>(s2 * mult_[2]);
 
-    uint64_t* dst = out_rows_16 + static_cast<size_t>(i) * 16;
-    for (int h = 0; h < 8; ++h) {
-      dst[h] = head_offsets_[h] + (mix2 % head_sizes_[h]);
-    }
-    for (int h = 8; h < 16; ++h) {
-      dst[h] = head_offsets_[h] + (mix3 % head_sizes_[h]);
+    const uint32_t n_loc = head_end_ - head_begin_;
+    uint64_t* dst = out_rows_16 + static_cast<size_t>(i) * n_loc;
+    for (uint32_t h = head_begin_; h < head_end_; ++h) {
+      uint64_t mix = (h < 8u) ? mix2 : mix3;
+      dst[h - head_begin_] = (head_offsets_[h] + (mix % head_sizes_[h])) - row_base_offset_;
     }
 
     t_prev2 = t_prev1;
@@ -292,7 +296,7 @@ void PLEStore::execute_gather(const uint64_t* row_ids, int total_rows, uint16_t*
 void PLEStore::start_async(const int32_t* token_ids, int num_tokens, PLEContextState& ctx, uint16_t* dst_bf16) {
   std::unique_lock<std::mutex> lk(mu_);
   cv_done_.wait(lk, [&] { return !busy_; });
-  req_rows_.resize(static_cast<size_t>(num_tokens) * 16);
+  req_rows_.resize(static_cast<size_t>(num_tokens) * local_heads());
   compute_row_ids(token_ids, num_tokens, ctx, req_rows_.data());
   req_dst_ = dst_bf16;
   busy_ = true;

@@ -138,3 +138,57 @@ At `k = 0` (`R = 1`), reading `6.761 GB` of active weights at GB10's `235.21 GB/
   - **Cold Prefill:** `1,473` toks: **`2,975.1 tok/s`** (`495.1 ms`); `5,973` toks: **`2,458.9 tok/s`**; `11,913` toks: **`2,346.2 tok/s`**; `23,793` toks: **`2,215.2 tok/s`**.
   - **Multi-Turn Prefix Snapshot (`6,018` toks, `5,997` cached):** `2,611.1 ms` cold -> **`133.9 ms`** cached (**19.5× speedup**).
   - **Multimodal Vision ViT (`256×256` PNG):** **`200.3 ms` TTFT**.
+
+---
+
+## E8. Twin-GB10 (`TP = 2`) over 200G Dual-Domain ConnectX-7 RoCE v2
+
+We connected two NVIDIA GB10 systems directly via a 200G ConnectX-7 cable (`2 × PCIe Gen5 x4` RoCE v2 domains, `MTU = 4096`) and evaluated both `Qwen/Qwen4-35B-A3B` (native BF16) and `Qwen/Qwen4-35B-A3B-FP8` (native block-`[128, 128]` FP8) with `--ple-ram` enabled on both ranks (`54.20 GiB`/box total for BF16, `29.30 GiB`/box total for FP8 — zero SSD I/O at runtime).
+
+### 1. ConnectX-7 CUDA-Graph Collective Microbenchmarks ([tp2_bench.cu](../engine/comm/tp2_bench.cu))
+
+| Collective (`CUDA Graph` replay, `cuMemCreate` `HOST_NUMA`) | Latency / Op | Per-Direction Bandwidth |
+|---|---:|---:|
+| `tp2_allreduce_bf16` `4 KiB` (`1 × 2048` decode sublayer, dual-domain split) | **`6.51 µs`** | `0.63 GB/s` |
+| `tp2_allreduce_bf16` `4 KiB` (`1 × 2048`, single-domain `split_from = 16 KiB` test) | `7.06 µs` | `0.58 GB/s` |
+| `tp2_allreduce_bf16` `12 KiB` (`3 × 2048` MTP `k = 2` verify sublayer) | **`8.74 µs`** | `1.41 GB/s` |
+| `tp2_allgather_rows_bf16` `248 KiB` (`1 × 124,160` `lm_head` decode) | **`24.52 µs`** | **`10.13 GB/s`** |
+| `tp2_allgather_rows_bf16` `745 KiB` (`3 × 124,160` `lm_head` MTP `k = 2` verify) | **`53.82 µs`** | **`13.84 GB/s`** |
+| `tp2_allreduce_bf16` `8 MiB` (`2048 × 2048` prefill chunk) | **`494.34 µs`** | **`16.97 GB/s`** (`33.94 GB/s` full-duplex) |
+
+*Note:* Splitting even `4 KiB` (`2 KiB` per PCIe x4 domain) beat single-domain (`6.51 µs` vs `7.06 µs`, and `8.74 µs` vs `9.25 µs` at `12 KiB`) because each `2 KiB` half fits inside a single `4096 B` RoCE v2 MTU packet and DMAs concurrently across both PCIe roots. Across all 40 trunk layers (`80` sublayer all-reduces + Layer 1 PLE all-gather + `lm_head` all-gather), total `TP = 2` RDMA overhead is **`~0.55 ms/step`** at `k = 0` and **`~0.76 ms/step`** (`0.25 ms/token`) at `MTP k = 2`.
+
+### 2. Shard Byte Verification & 40-Layer `TP = 2` Golden Checks
+
+- **Combined Rank 0 + Rank 1 Byte Verification (`q4w_verify --q4w-r1 --ple-r1`):**
+  - **BF16 `TP = 2`:** `PASSED ALL: verified 1466/1466 checkpoint tensors (108.405 GiB compared, 0 bad bytes)` (`34.18 GiB` GPU + `0.95 GiB` host `.q4w` + `19.07 GiB` PLE per rank; `ple_test` bit-exact on both ranks).
+  - **FP8 `TP = 2`:** `PASSED ALL: verified 64361/64361 checkpoint tensors (58.589 GiB compared, 0 bad bytes)` (`18.81 GiB` GPU + `0.95 GiB` host `.q4w` + `9.54 GiB` PLE per rank; `ple_test` bit-exact on both ranks).
+- **40-Layer `golden_verify` (`TP = 2` over ConnectX-7):**
+  - **BF16 `TP = 2`:** `Layer 0 rel_L2 = 6.0111e-03`, `Layer 39 rel_L2 = 1.5836e-01`, `qsa_topk = 100.0%`, `argmax = 15/16` (`last_tok_match = YES`), `MTP k = 1..3` = `EXACT MATCH`, `Eager == CUDA Graph` = `BIT-EXACT`, `Prefix snapshot` = `BIT-EXACT`, **`refhash = 0xf453b4a5051dc78b`**!
+  - **FP8 `TP = 2`:** `Layer 0 rel_L2 = 8.1968e-03`, `Layer 39 rel_L2 = 1.5222e-01`, `qsa_topk = 100.0%`, `argmax = 15/16` (`last_tok_match = YES`), `MTP k = 1..3` = `EXACT MATCH`, `Eager == CUDA Graph` = `BIT-EXACT`, `Prefix snapshot` = `BIT-EXACT`, `chunk_size = 7` = `24/24`, **`refhash = 0xf453b4a5051dc78b`**!
+
+### 3. End-to-End `TP = 2` HTTP/SSE Benchmarks (`./serve_tp2.sh` + [bench.py](../bench/bench.py))
+
+#### A. Single-Stream Decode & Lossless MTP (`k = 0..3`, `--ple-ram`)
+
+| Variant & Workload | `k = 0` (no draft) | `k = 1` (`R = 2`) | `k = 2` (`R = 3`, default) | `k = 3` (`R = 4`) | Greedy Equivalence |
+|---|---|---|---|---|---|
+| **BF16 `TP=2` Prose** | `47.37 tok/s` (`21.11 ms`) | `65.06 tok/s` (`28.29 ms`, `acc=85.5%`) | **`67.28 tok/s`** (`34.32 ms`, `2.31 tok/step`, `acc=65.5%`) | `66.57 tok/s` (`40.59 ms`) | **EXACT** (`k=0..3`) |
+| **BF16 `TP=2` C++20 Code** | `47.38 tok/s` (`21.11 ms`) | `68.00 tok/s` (`27.87 ms`, `acc=89.6%`) | **`70.44 tok/s`** (`34.02 ms`, `2.40 tok/step`, `acc=71.4%`) | `65.24 tok/s` (`39.73 ms`) | **EXACT** (`k=0..3`) |
+| **BF16 `TP=2` JSON** | `47.16 tok/s` (`21.20 ms`) | `66.21 tok/s` (`28.21 ms`, `acc=88.2%`) | **`69.47 tok/s`** (`34.49 ms`, `2.40 tok/step`, `acc=71.4%`) | `62.85 tok/s` (`40.41 ms`) | **EXACT** (`k=0..3`) |
+| **BF16 `TP=2` Agentic** | `46.33 tok/s` (`21.58 ms`) | `66.44 tok/s` (`29.06 ms`, `acc=96.6%`) | **`70.90 tok/s`** (`35.90 ms`, `2.55 tok/step`, `acc=79.5%`) | `70.29 tok/s` (`41.93 ms`) | **EXACT** (`k=0..3`) |
+| **FP8 `TP=2` Prose** | `53.40 tok/s` (`18.73 ms`) | `78.89 tok/s` (`24.03 ms`, `acc=89.6%`) | **`82.82 tok/s`** (`28.93 ms`, `2.40 tok/step`, `acc=69.8%`) | `72.79 tok/s` (`33.55 ms`) | **EXACT** (`k=0..3`) |
+| **FP8 `TP=2` C++20 Code** | `52.90 tok/s` (`18.90 ms`) | `77.72 tok/s` (`24.03 ms`, `acc=86.8%`) | **`79.54 tok/s`** (`29.03 ms`, `2.31 tok/step`, `acc=66.4%`) | `72.64 tok/s` (`33.62 ms`) | **EXACT** (`k=0..3`) |
+| **FP8 `TP=2` JSON** | `53.90 tok/s` (`18.55 ms`) | `79.50 tok/s` (`23.84 ms`, `acc=89.6%`) | **`85.46 tok/s`** (`29.14 ms`, `2.49 tok/step`, `acc=75.5%`) | `78.73 tok/s` (`33.61 ms`) | **EXACT** (`k=0..3`) |
+| **FP8 `TP=2` Agentic** | `52.30 tok/s` (`19.12 ms`) | `78.76 tok/s` (`24.62 ms`, `acc=97.0%`) | **`85.04 tok/s`** (`30.10 ms`, `2.56 tok/step`, `acc=80.0%`) | `75.56 tok/s` (`35.29 ms`) | **EXACT** (`k=0..3`) |
+
+#### B. Cold Prefill, Prefix Snapshot & Vision TTFT (`TP = 2`)
+
+| Prompt / Workload | `2× GB10` BF16 (`TP=2`) | `2× GB10` FP8 (`TP=2`) |
+|---|---:|---:|
+| Cold Prefill `1,473` tokens | `411.6 ms` (**`3,579.0 tok/s`**) | `345.7 ms` (**`4,261.3 tok/s`**) |
+| Cold Prefill `5,973` tokens | `1,926.9 ms` (**`3,099.8 tok/s`**) | `1,741.9 ms` (**`3,429.0 tok/s`**) |
+| Cold Prefill `11,913` tokens | `4,057.9 ms` (**`2,935.8 tok/s`**) | `3,687.2 ms` (**`3,230.9 tok/s`**) |
+| Cold Prefill `23,793` tokens | `8,653.9 ms` (**`2,749.4 tok/s`**) | `7,901.5 ms` (**`3,011.2 tok/s`**) |
+| Cached Turn-2 TTFT (`6,018` toks, `5,997` cached) | **`182.2 ms`** (`11.4×` vs `2,071.2 ms` cold) | **`159.3 ms`** (`11.8×` vs `1,874.4 ms` cold) |
+| Multimodal Vision ViT (`256×256` PNG) | **`194.1 ms` TTFT** | **`154.5 ms` TTFT** |
