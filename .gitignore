@@ -1,0 +1,9 @@
+engine/build/
+frontend/target/
+micro/gb10_bench
+micro/ple_iobench
+__pycache__/
+*.pyc
+.DS_Store
+*.q4w
+*.bin
